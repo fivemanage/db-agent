@@ -9,6 +9,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/fivemanage/db-agent/internal/config"
+	"github.com/go-sql-driver/mysql"
 )
 
 func TestBackupAccountLeastPrivilegeSQL(t *testing.T) {
@@ -44,14 +45,14 @@ func TestBackupAccountLeastPrivilegeSQL(t *testing.T) {
 }
 
 func TestProvisionAccountPersistenceAndRollback(t *testing.T) {
-	for _, failure := range []string{"", "create", "grant", "persist", "cleanup"} {
+	for _, failure := range []string{"", "create", "grant", "schema denied", "routine denied", "persist", "cleanup"} {
 		t.Run(failure, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			statements, err := LocalBackupAccountSQL("mysql", "8.4.0", []string{"game_db"}, "127.0.0.1", "localhost")
+			statements, err := LocalBackupAccountSQL("mariadb", "11.7.2", []string{"game_db"}, "127.0.0.1", "localhost")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -68,6 +69,10 @@ func TestProvisionAccountPersistenceAndRollback(t *testing.T) {
 						grant.WillReturnError(rawErr)
 						break
 					}
+					if (failure == "schema denied" && i == 0) || (failure == "routine denied" && i == 1) {
+						grant.WillReturnError(&mysql.MySQLError{Number: 1044, Message: rawErr.Error()})
+						break
+					}
 					grant.WillReturnResult(sqlmock.NewResult(0, 0))
 				}
 				if failure != "" {
@@ -80,8 +85,8 @@ func TestProvisionAccountPersistenceAndRollback(t *testing.T) {
 				}
 			}
 			persisted := false
-			admin := config.DatabaseConfig{Host: "127.0.0.1", Port: 3306, User: "root", Password: "raw-admin-secret", Databases: []string{"game_db"}}
-			err = provisionAccount(context.Background(), db, admin, "mysql", "localhost", statements, func(c config.DatabaseConfig) error {
+			admin := config.DatabaseConfig{Host: "127.0.0.1", Port: 3307, User: "root", Password: "raw-admin-secret", Databases: []string{"game_db"}}
+			err = provisionAccount(context.Background(), db, admin, "mariadb", "localhost", statements, func(c config.DatabaseConfig) error {
 				persisted = true
 				if c.User != "db_agent_backup" || c.Password == admin.Password || len(c.Password) != 64 || c.Databases[0] != "game_db" {
 					t.Fatal("admin credentials passed to persistence or scope changed")
@@ -96,6 +101,22 @@ func TestProvisionAccountPersistenceAndRollback(t *testing.T) {
 			}
 			if err != nil && strings.Contains(err.Error(), "raw-admin-secret") {
 				t.Fatal("raw DB error leaked")
+			}
+			switch failure {
+			case "schema denied", "routine denied":
+				permission := "SELECT, SHOW VIEW, EVENT, and TRIGGER on the selected database"
+				if failure == "routine denied" {
+					permission = "SHOW CREATE ROUTINE on *.*"
+				}
+				for _, want := range []string{permission, "WITH GRANT OPTION", "port 3307", "removed the user it just created", "db-agent configure", "don't need a new setup token"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("missing %q in grant guidance: %v", want, err)
+					}
+				}
+			case "grant":
+				if strings.Contains(err.Error(), "WITH GRANT OPTION") {
+					t.Fatal("unclassified error was treated as a permissions problem")
+				}
 			}
 			if persisted != (failure == "" || failure == "persist" || failure == "cleanup") {
 				t.Fatal("persistence called after failed SQL")

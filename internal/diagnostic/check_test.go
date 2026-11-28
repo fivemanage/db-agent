@@ -98,19 +98,19 @@ func TestAPIRejectsUnsafeURLsAndRedactsErrors(t *testing.T) {
 
 func TestKeyAccess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "encryption.key")
-	if CheckKey(path).Passed || CheckKey("").Passed {
+	if checkRecoveryKey(config.EncryptionConfig{KeyFile: path}).Passed || checkRecoveryKey(config.EncryptionConfig{}).Passed {
 		t.Fatal("missing key passed")
 	}
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if CheckKey(path).Passed {
+	if checkRecoveryKey(config.EncryptionConfig{KeyFile: path}).Passed {
 		t.Fatal("empty key passed")
 	}
 	if err := os.WriteFile(path, []byte("never-print-this"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	check := CheckKey(path)
+	check := checkRecoveryKey(config.EncryptionConfig{KeyFile: path})
 	if check.Passed || strings.Contains(check.Message, "never-print-this") {
 		t.Fatalf("check=%+v", check)
 	}
@@ -119,11 +119,21 @@ func TestKeyAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if check := CheckKey(valid); !check.Passed || strings.Contains(check.Message, k.RecoveryString()) {
+	settings := config.EncryptionConfig{KeyFile: valid, KeyID: k.ID(), KeyAcknowledged: true}
+	if check := checkRecoveryKey(settings); !check.Passed || strings.Contains(check.Message, k.RecoveryString()) {
 		t.Fatal("valid private key rejected or disclosed")
 	}
-	if CheckKey(filepath.Dir(path)).Passed {
+	if checkRecoveryKey(config.EncryptionConfig{KeyFile: filepath.Dir(path)}).Passed {
 		t.Fatal("directory key passed")
+	}
+
+	settings.KeyAcknowledged = false
+	if check := checkRecoveryKey(settings); check.Passed || !strings.Contains(check.Message, "If FiveManage has saved a copy, select Finish setup") || strings.Contains(check.Message, k.RecoveryString()) {
+		t.Fatal("unconfirmed key was not reported safely with dashboard instructions")
+	}
+	settings.KeyID = strings.Repeat("a", 64)
+	if check := checkRecoveryKey(settings); check.Passed || !strings.Contains(check.Message, "Restore the original file") || strings.Contains(check.Message, "Finish setup") {
+		t.Fatal("mismatched key was treated as waiting for confirmation")
 	}
 }
 

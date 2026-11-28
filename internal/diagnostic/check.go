@@ -2,8 +2,10 @@ package diagnostic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -25,7 +27,7 @@ type Report struct {
 
 func RunReport(ctx context.Context, settings config.Config) Report {
 	configCheck := database.Check{Name: "Config", Passed: true, Message: "Configuration is valid."}
-	if err := settings.Validate(); err != nil {
+	if err := settings.ValidateBackupSettings(); err != nil {
 		configCheck.Passed, configCheck.Message = false, err.Error()+"; complete local setup in the config file."
 	}
 
@@ -33,32 +35,33 @@ func RunReport(ctx context.Context, settings config.Config) Report {
 	_, tooling := database.DetectTools(ctx, report.Driver, report.Version)
 	checks := append([]database.Check{configCheck}, report.Checks...)
 
-	keyCheck := CheckKey(settings.Encryption.KeyFile)
-	if keyCheck.Passed {
-		k, err := key.Load(settings.Encryption.KeyFile)
-		if err != nil || !settings.Encryption.KeyAcknowledged || k.ID() != settings.Encryption.KeyID {
-			keyCheck.Passed = false
-			keyCheck.Message = "Recovery key must match its saved fingerprint and be acknowledged; run db-agent configure --key."
-		}
-	}
-
-	return Report{Checks: append(checks, tooling, keyCheck, CheckAPI(ctx, settings.APIURL)), Driver: report.Driver, Version: report.Version}
+	return Report{Checks: append(checks, tooling, checkRecoveryKey(settings.Encryption), CheckAPI(ctx, settings.APIURL)), Driver: report.Driver, Version: report.Version}
 }
 
-func CheckKey(path string) database.Check {
-	check := database.Check{Name: "Encryption key access"}
-	if path == "" {
-		check.Message = "Set up and acknowledge your local recovery key with db-agent configure --key."
+func checkRecoveryKey(settings config.EncryptionConfig) database.Check {
+	check := database.Check{Name: "Recovery key"}
+	if strings.TrimSpace(settings.KeyFile) == "" {
+		if settings.KeyID != "" || settings.KeyAcknowledged {
+			check.Message = "The recovery key file path is missing. Restore the original key and its path in the private config."
+		} else {
+			check.Message = "The key isn't ready yet. Connect your database, then return to its FiveManage dashboard page to finish setup."
+		}
 		return check
 	}
 
-	if _, err := key.Load(path); err != nil {
-		check.Message = "Recovery key must be a valid private dbak1_ file; check its path, permissions, and service-account access. Restore the original key rather than generating a replacement."
-		return check
+	k, err := key.Load(settings.KeyFile)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		check.Message = "The recovery key file is missing. Restore the original key file. Do not generate a replacement."
+	case err != nil:
+		check.Message = "The recovery key file couldn't be read or is invalid. Check its permissions and make sure the agent can read it. Keep the original file."
+	case settings.KeyID != k.ID():
+		check.Message = "The recovery key doesn't match the saved key. Restore the original file before continuing."
+	case !settings.KeyAcknowledged:
+		check.Message = "The key is already on this server. Open your database in FiveManage. If FiveManage has saved a copy, select Finish setup. Otherwise, save the key file off this server, then select Finish setup."
+	default:
+		check.Passed, check.Message = true, "Recovery key is valid and confirmed."
 	}
-
-	check.Passed, check.Message = true, "Local recovery key format and private file permissions are valid."
-
 	return check
 }
 

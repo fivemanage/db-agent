@@ -78,7 +78,9 @@ curl -fsSL https://fivemanage.com/install/database.sh | sudo bash
 
 ### 4. Finish in the dashboard
 
-Return to your database page in FiveManage, confirm your recovery key setup, and click **Finish setup**. The agent runs its checks and immediately starts your first backup.
+Return to your database page in FiveManage. If FiveManage has saved a recovery key copy, click **Finish setup** without copying or pasting the key. If you're keeping your own copy, save the file shown in the dashboard somewhere safe off the server and confirm it there.
+
+If a check fails, fix the issue and retry in the dashboard. You don't need to create a new key. Check **Backups** to confirm your first backup completed.
 
 ---
 

@@ -58,12 +58,15 @@ func configureRecoveryKey(cmd *cobra.Command, path string) error {
 			return err
 		}
 		terminal.warn("Save it in a password manager or somewhere off this server.")
-		terminal.note("Without it your backups can't be restored. FiveManage doesn't keep a copy.")
+		terminal.note("You need the original recovery key to restore your backups.")
 		return nil
 	}, func(existing bool, k key.Key) error {
 		if existing {
 			output.info("This server already has a recovery key. It isn't shown again.")
-			output.note("Lost your copy? Back up the key file from the agent's config folder first.")
+			output.note("If FiveManage has saved a copy, you can exit this command and select Finish setup in the dashboard instead.")
+			if keyPath, err := config.ResolveKeyPath(path, settings.Encryption.KeyFile); err == nil {
+				output.note("To save your own copy, keep this file somewhere safe off the server: " + displayPath(keyPath))
+			}
 		}
 		output.ask("Paste your saved key to confirm", "hidden")
 		entered, err := term.ReadPassword(int(os.Stdin.Fd()))

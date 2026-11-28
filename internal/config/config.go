@@ -188,15 +188,7 @@ func (c Config) WithDashboardOverrides(overrides DashboardOverrides) (Config, er
 }
 
 func (c Config) Validate() error {
-	if err := c.ValidateAgent(); err != nil {
-		return err
-	}
-
-	if err := c.Database.Validate(); err != nil {
-		return err
-	}
-
-	if err := c.Backup.Validate(); err != nil {
+	if err := c.ValidateBackupSettings(); err != nil {
 		return err
 	}
 
@@ -205,10 +197,23 @@ func (c Config) Validate() error {
 	}
 
 	if !c.Encryption.KeyAcknowledged || !validKeyID(c.Encryption.KeyID) {
-		return errors.New("recovery key must be saved and acknowledged; run db-agent configure --key")
+		return errors.New("recovery key must be saved and acknowledged; open your database in the FiveManage dashboard and select Finish setup")
 	}
 
 	return nil
+}
+
+// ValidateBackupSettings checks configuration independently of the recovery key.
+func (c Config) ValidateBackupSettings() error {
+	if err := c.ValidateAgent(); err != nil {
+		return err
+	}
+
+	if err := c.Database.Validate(); err != nil {
+		return err
+	}
+
+	return c.Backup.Validate()
 }
 
 func (c BackupConfig) Validate() error {

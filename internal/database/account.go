@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/fivemanage/db-agent/internal/config"
+	"github.com/go-sql-driver/mysql"
 )
 
 const backupAccount = "'db_agent_backup'@'localhost'"
@@ -195,7 +196,7 @@ func provisionAccount(ctx context.Context, db accountExecutor, admin config.Data
 				// identity unless this call positively knows it created it.
 				failure = errors.New("could not create the approved db_agent_backup account; check CREATE USER privileges and whether an account already exists. Existing accounts are never changed; use an existing backup account or ask a local administrator to inspect it")
 			} else {
-				failure = errors.New("could not grant backup access; ask a local administrator for grant authority on the selected schemas and routine visibility, or use an existing backup account")
+				failure = backupGrantError(err, statement, admin.Port)
 			}
 			break
 		}
@@ -221,7 +222,32 @@ func provisionAccount(ctx context.Context, db accountExecutor, admin config.Data
 		}
 	}
 	if incomplete {
-		return fmt.Errorf("%w; cleanup failed: ask a local administrator to inspect the newly created db_agent_backup account before retrying", failure)
+		return fmt.Errorf("%w. The agent couldn't remove the new db_agent_backup user. Ask your database admin to check that user before retrying", failure)
 	}
-	return fmt.Errorf("%w; the backup account confirmed created by this attempt was removed; retry setup or use an existing account", failure)
+	return fmt.Errorf("%w. The agent removed the user it just created. Once the issue is fixed, run db-agent configure again. You don't need a new setup token", failure)
+}
+
+func backupGrantError(err error, statement string, port int) error {
+	permission := "SELECT, SHOW VIEW, EVENT, and TRIGGER on the selected database"
+	switch {
+	case strings.HasPrefix(statement, "GRANT SHOW CREATE ROUTINE ON *.* TO "):
+		permission = "SHOW CREATE ROUTINE on *.* (to read stored procedure and function definitions)"
+	case strings.HasPrefix(statement, "GRANT SHOW_ROUTINE ON *.* TO "):
+		permission = "SHOW_ROUTINE on *.* (to read stored procedure and function definitions)"
+	case strings.HasPrefix(statement, "GRANT SELECT ON `mysql`.`proc` TO "):
+		permission = "SELECT on mysql.proc (to read stored procedure and function definitions)"
+	}
+
+	// Server error text can contain credentials. Only the numeric code and
+	// the description of the agent's own grant may be shown in setup.
+	var dbErr *mysql.MySQLError
+	if errors.As(err, &dbErr) {
+		switch dbErr.Number {
+		case 1044, 1045, 1142, 1143, 1227:
+			return fmt.Errorf("your setup login couldn't give the backup user %s (database error %d). Ask your database admin to give your setup login those permissions WITH GRANT OPTION on port %d, or use a different admin login for setup", permission, dbErr.Number, port)
+		default:
+			return fmt.Errorf("the database rejected %s for the backup user (database error %d). Share this error number with your database admin and ask them to check the server logs", permission, dbErr.Number)
+		}
+	}
+	return fmt.Errorf("couldn't finish giving the backup user %s. Check that the database is running on port %d and try again", permission, port)
 }

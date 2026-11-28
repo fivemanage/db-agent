@@ -58,6 +58,9 @@ var configureCmd = &cobra.Command{
 			case "2":
 				return configureLocalRestoreAccess(cmd, input, settings)
 			case "3":
+				if !settings.Encryption.KeyAcknowledged {
+					showDashboardSetupNextStep(newSetupOutput(cmd.OutOrStdout()))
+				}
 				return nil
 			default:
 				return errors.New("select 1, 2, or 3; existing settings are preserved")
@@ -65,7 +68,16 @@ var configureCmd = &cobra.Command{
 		}
 
 		newSetupOutput(cmd.OutOrStdout()).title("Database connection", "Your database login stays on this machine.")
-		return configureLocalDatabase(cmd, input, settings.Database, false)
+		if err := configureLocalDatabase(cmd, input, settings.Database, false); err != nil {
+			return err
+		}
+		view := newSetupOutput(cmd.OutOrStdout())
+		if !settings.Encryption.KeyAcknowledged {
+			showDashboardSetupNextStep(view)
+		} else {
+			view.note("Run db-agent test to check the full setup.")
+		}
+		return nil
 	},
 }
 
@@ -132,7 +144,6 @@ func configureDatabase(ctx context.Context, input *bufio.Reader, output io.Write
 			if setup.restore != nil {
 				return setup.restore(candidate)
 			}
-			view.note("Run db-agent test to check the full setup.")
 			return nil
 		}
 
@@ -176,7 +187,10 @@ func setupDatabase(ctx context.Context, input *bufio.Reader, output io.Writer, c
 	}
 
 	if report.Administrative || strings.EqualFold(candidate.User, "root") {
-		return errors.New("admin logins are never saved; let setup create a backup user, or connect with an existing backup user")
+		if !report.CanCreateUser {
+			return errors.New("this admin login won't be saved for backups. The agent couldn't verify CREATE USER permission for it. Ask your database admin for a setup login that can create users and grant permissions, or enter an existing dedicated backup login")
+		}
+		return errors.New("this admin login won't be saved for backups. Choose Yes when setup offers to create a backup user, or enter an existing dedicated backup login")
 	}
 
 	if candidate.Password == "" {

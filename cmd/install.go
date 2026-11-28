@@ -120,12 +120,17 @@ var installCmd = &cobra.Command{
 			}
 		}
 
-		output.section("Finish setup in your dashboard")
-		output.info("Go back to the database page in the FiveManage dashboard to save your recovery key and start the first backup.")
+		showDashboardSetupNextStep(output)
 		output.note(fmt.Sprintf("Dashboard: %s", displayText(settings.APIURL)))
 		output.note("You can close this terminal.")
 		return nil
 	},
+}
+
+func showDashboardSetupNextStep(output setupOutput) {
+	output.section("Finish setup in your dashboard")
+	output.info("Open your database in FiveManage. If FiveManage has saved a recovery key copy, select Finish setup.")
+	output.note("If you're keeping your own copy, follow the dashboard's instructions to save the key file off this server, then select Finish setup.")
 }
 
 func ensureEnrollment(ctx context.Context, path, apiURL string, readToken func() (string, error), register func(context.Context, string, string, string) (string, error)) (config.Config, error) {

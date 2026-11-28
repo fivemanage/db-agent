@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/fivemanage/db-agent/internal/config"
 )
 
 func TestKeyRejectsBroadPermissionsAndFIFOs(t *testing.T) {
@@ -17,14 +19,14 @@ func TestKeyRejectsBroadPermissionsAndFIFOs(t *testing.T) {
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if CheckKey(path).Passed {
+	if checkRecoveryKey(config.EncryptionConfig{KeyFile: path}).Passed {
 		t.Fatal("world-readable key accepted")
 	}
 	fifo := filepath.Join(t.TempDir(), "fifo")
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if CheckKey(fifo).Passed {
+	if checkRecoveryKey(config.EncryptionConfig{KeyFile: fifo}).Passed {
 		t.Fatal("FIFO accepted")
 	}
 }
