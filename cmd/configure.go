@@ -102,7 +102,7 @@ func configureLocalDatabase(cmd *cobra.Command, input *bufio.Reader, previous co
 	}
 
 	setup := databaseSetup{
-		inspect:   database.Inspect,
+		inspect:   database.InspectSetup,
 		provision: database.ProvisionBackupAccount,
 		save:      func(candidate config.DatabaseConfig) error { return config.SaveDatabase(configPath, candidate) },
 	}
@@ -124,6 +124,11 @@ type databaseSetup struct {
 	restore   func(config.DatabaseConfig) error
 }
 
+var (
+	errChangeBackupLogin   = errors.New("change backup login")
+	errCancelDatabaseSetup = errors.New("configuration canceled; no settings were changed")
+)
+
 func configureDatabase(ctx context.Context, input *bufio.Reader, output io.Writer, previous config.DatabaseConfig, readSecret func() (string, error), setup databaseSetup) error {
 	view := newSetupOutput(output)
 
@@ -133,8 +138,9 @@ func configureDatabase(ctx context.Context, input *bufio.Reader, output io.Write
 		}
 
 		candidate, err := promptDatabaseConnection(input, output, previous, readSecret)
+		var provisioned bool
 		if err == nil {
-			err = setupDatabase(ctx, input, output, candidate, setup)
+			provisioned, err = setupDatabase(ctx, input, output, candidate, setup)
 		}
 
 		if ctx.Err() != nil {
@@ -142,9 +148,19 @@ func configureDatabase(ctx context.Context, input *bufio.Reader, output io.Write
 		}
 		if err == nil {
 			if setup.restore != nil {
-				return setup.restore(candidate)
+				var admin config.DatabaseConfig
+				if provisioned {
+					admin = candidate
+				}
+				return setup.restore(admin)
 			}
 			return nil
+		}
+		if errors.Is(err, errChangeBackupLogin) {
+			continue
+		}
+		if errors.Is(err, errCancelDatabaseSetup) {
+			return fmt.Errorf("%w; enrollment and existing config/key are preserved; resume with db-agent configure", err)
 		}
 
 		view.fail(sentence(err.Error()))
@@ -155,70 +171,77 @@ func configureDatabase(ctx context.Context, input *bufio.Reader, output io.Write
 	}
 }
 
-func setupDatabase(ctx context.Context, input *bufio.Reader, output io.Writer, candidate config.DatabaseConfig, setup databaseSetup) error {
+func setupDatabase(ctx context.Context, input *bufio.Reader, output io.Writer, candidate config.DatabaseConfig, setup databaseSetup) (bool, error) {
 	view := newSetupOutput(output)
-	stop := view.spin("Testing the connection")
-	report := setup.inspect(ctx, candidate)
-	stop()
+	report, rechecked, err := inspectBackupLogin(ctx, input, output, candidate, setup.inspect)
+	if err != nil {
+		return false, err
+	}
 
 	// Backup grants may be missing on an admin account, but connectivity,
 	// version and the selected schema must pass before any SQL changes.
 	if len(report.Checks) < 4 || !checksPassed(report.Checks[:4]) {
 		printFailedChecks(output, report.Checks)
-		return fmt.Errorf("couldn't connect to %s; nothing was changed", describeConnection(candidate))
+		return false, fmt.Errorf("couldn't connect to %s; nothing was changed", describeConnection(candidate))
 	}
 	view.ok(fmt.Sprintf("Connected to %s %s (%s)", serverName(report.Driver), displayText(report.Version), describeConnection(candidate)))
 
 	candidate.Driver = report.Driver
-	if report.CanCreateUser {
+	if report.CanCreateUser && !rechecked {
 		_, planErr := database.LocalBackupAccountSQL(report.Driver, report.Version, candidate.Databases, candidate.Host, report.ClientHost)
-		if planErr != nil {
+		if report.PartialRevokes || report.GrantRulesUnverified {
+			view.warn("Can't create a backup user automatically without verified schema-grant rules (MySQL partial_revokes must be OFF). Ask your DBA for a dedicated backup login; do not change the setting for setup.")
+		} else if planErr != nil {
 			view.warn(fmt.Sprintf("Can't create a backup user automatically: %v", planErr))
 		} else {
 			view.note("This is an admin login. We'll use it once to create a read-only backup user and never save it.")
 			create, err := confirm(input, output, "Create a read-only backup user?", true)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if create {
-				return createBackupAccount(ctx, output, candidate, report, setup)
+				return true, createBackupAccount(ctx, output, candidate, report, setup)
 			}
 		}
 	}
 
-	if report.Administrative || strings.EqualFold(candidate.User, "root") {
-		if !report.CanCreateUser {
-			return errors.New("this admin login won't be saved for backups. The agent couldn't verify CREATE USER permission for it. Ask your database admin for a setup login that can create users and grant permissions, or enter an existing dedicated backup login")
+	if report.Administrative || report.CanCreateUser || strings.EqualFold(candidate.User, "root") {
+		if rechecked {
+			return false, errors.New("this login has administrative access and won't be saved for backups. Use a dedicated backup login with only backup privileges")
 		}
-		return errors.New("this admin login won't be saved for backups. Choose Yes when setup offers to create a backup user, or enter an existing dedicated backup login")
+		if !report.CanCreateUser {
+			printFailedChecks(output, report.Checks[4:])
+			return false, errors.New("this login may have data-write, administrative, role-based, or out-of-scope access and won't be saved for backups. Use a dedicated backup login with direct grants, or ask your database administrator for a one-time setup login that can create users and grant permissions")
+		}
+		return false, errors.New("this admin login won't be saved for backups. Use a dedicated backup login, or approve one-time account creation when available")
 	}
 
 	if candidate.Password == "" {
-		return errors.New("saved backup logins require a password; let setup create a backup user, or use a password-protected backup login")
+		return false, errors.New("saved backup logins require a password; let setup create a backup user, or use a password-protected backup login")
 	}
 
 	if !report.Passed() {
 		printFailedChecks(output, report.Checks)
-		return errors.New("this login is missing backup permissions; ask your database administrator to grant them, then try again")
+		return false, errors.New("this login is missing backup permissions; ask your database administrator to grant them, then try again")
 	}
 
 	use, err := confirm(input, output, "Use this login for backups? It's saved on this machine only.", false)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !use {
-		return errors.New("configuration canceled; no settings were changed")
+		return false, errCancelDatabaseSetup
 	}
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	if err := setup.save(candidate); err != nil {
-		return err
+		return false, err
 	}
 
 	view.ok("Backup login saved")
-	return nil
+	return false, nil
 }
 
 func createBackupAccount(ctx context.Context, output io.Writer, admin config.DatabaseConfig, report database.Report, setup databaseSetup) error {
@@ -279,12 +302,21 @@ func serverName(driver string) string {
 
 func promptDatabaseConnection(input *bufio.Reader, output io.Writer, previous config.DatabaseConfig, readSecret func() (string, error)) (config.DatabaseConfig, error) {
 	view := newSetupOutput(output)
-	view.info("How should we connect to your database?")
-	view.note("1  Paste your game server's connection string (recommended)")
-	view.note("2  Enter the details manually")
-	mode, err := prompt(input, output, "Choose", "1")
-	if err != nil {
-		return config.DatabaseConfig{}, err
+	var mode string
+	var err error
+	for {
+		view.info("How should we connect to your database?")
+		view.note("1  Paste a database connection string")
+		view.note("2  Enter the details manually")
+		view.note("?  Need help choosing a database login?")
+		mode, err = prompt(input, output, "Choose", "1")
+		if err != nil {
+			return config.DatabaseConfig{}, err
+		}
+		if mode != "?" {
+			break
+		}
+		showBackupAccountHelp(view)
 	}
 
 	var candidate config.DatabaseConfig
@@ -327,7 +359,7 @@ func promptDatabaseConnection(input *bufio.Reader, output io.Writer, previous co
 			candidate.Databases = []string{name}
 		}
 	default:
-		err = errors.New("select connection input 1 or 2")
+		err = errors.New("select connection input 1 or 2, or ? for backup account help")
 	}
 
 	if err != nil {

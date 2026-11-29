@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/fivemanage/db-agent/internal/config"
 	"github.com/fivemanage/db-agent/internal/database"
@@ -22,16 +23,36 @@ type restoreInstallSetup struct {
 }
 
 func configureInstallRestoreAccess(cmd *cobra.Command, input *bufio.Reader, admin config.DatabaseConfig) error {
+	err := attemptInstallRestoreAccess(cmd, input, admin)
+	return continueInstallAfterRestore(cmd.Context(), cmd.OutOrStdout(), err)
+}
+
+func attemptInstallRestoreAccess(cmd *cobra.Command, input *bufio.Reader, admin config.DatabaseConfig) error {
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		return errors.New("install requires an interactive local terminal for dashboard restore setup; backup settings are preserved")
 	}
 	settings, err := config.LoadDiagnostic(configPath)
 	if err != nil {
-		return err
+		return errors.New("could not read local settings for dashboard restore setup")
 	}
 	return setupDashboardRestores(cmd.Context(), input, cmd.OutOrStdout(), settings, admin,
 		func() (string, error) { value, err := term.ReadPassword(int(os.Stdin.Fd())); return string(value), err },
 		restoreAccountSetup(configPath, settings.Database))
+}
+
+func continueInstallAfterRestore(ctx context.Context, output io.Writer, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	if err != nil {
+		view := newSetupOutput(output)
+		view.warn(sentence(err.Error()))
+		view.note("Continuing with saved backup settings. To check or set up restore access later, run db-agent configure --restore-access.")
+	}
+	return nil
 }
 
 func setupDashboardRestores(ctx context.Context, input *bufio.Reader, output io.Writer, settings config.Config, admin config.DatabaseConfig, readSecret func() (string, error), setup restoreInstallSetup) error {
@@ -63,12 +84,14 @@ func setupDashboardRestores(ctx context.Context, input *bufio.Reader, output io.
 	if settings.Restore.User != "" {
 		question = "Turn dashboard restores back on with your saved restore user?"
 	}
-	enable, err := confirm(input, output, question, false)
+	enable, err := promptRestoreOptIn(input, output, question, func() bool {
+		return showRestoreAccountHelp(ctx, output, settings.Database, setup.inspect)
+	})
 	if err != nil {
 		return err
 	}
 	if !enable {
-		view.info("Skipped. Run db-agent configure --restore-access to enable dashboard restores later.")
+		view.info("Skipped. Backup setup continues.")
 		return nil
 	}
 	persist := func(access config.RestoreConfig) error {
@@ -99,6 +122,30 @@ func setupDashboardRestores(ctx context.Context, input *bufio.Reader, output io.
 		return fmt.Errorf("dashboard restore setup incomplete: %w; backup settings are preserved; run db-agent configure --restore-access to resume or continue backup-only", err)
 	}
 	return nil
+}
+
+func promptRestoreOptIn(input *bufio.Reader, output io.Writer, question string, help func() bool) (bool, error) {
+	view := newSetupOutput(output)
+	view.note("Enter ? for manual restore account SQL. To use a separately prepared account without entering an admin login, skip here and run db-agent configure --restore-access, then choose Use an existing restore account.")
+	for {
+		answer, err := prompt(input, output, question+" (y/N, ? for help)", "")
+		if err != nil {
+			return false, err
+		}
+		switch {
+		case answer == "?":
+			if !help() {
+				return false, nil
+			}
+			view.note("Press Enter to skip. When your separate account is ready, run db-agent configure --restore-access and choose Use an existing restore account to check and authorize it.")
+		case affirmative(answer):
+			return true, nil
+		case answer == "" || strings.EqualFold(answer, "n") || strings.EqualFold(answer, "no"):
+			return false, nil
+		default:
+			view.warn("Enter y, n, or ? for help.")
+		}
+	}
 }
 
 func createInstallRestoreAccount(ctx context.Context, input *bufio.Reader, output io.Writer, backup, admin config.DatabaseConfig, readSecret func() (string, error), setup restoreInstallSetup, persist func(config.RestoreConfig) error) error {
@@ -139,6 +186,9 @@ func createInstallRestoreAccount(ctx context.Context, input *bufio.Reader, outpu
 	}
 	if len(report.Checks) < 4 || !report.CanCreateUser || report.Driver != backup.Driver {
 		return errors.New("administrator connection or CREATE USER permission could not be verified; no restore account was created")
+	}
+	if report.Driver == "mysql" && (report.PartialRevokes || report.GrantRulesUnverified) {
+		return errors.New("dashboard restores require MySQL partial_revokes to be OFF on MySQL 8 and later; no restore account was created; continue with backups only without changing the setting")
 	}
 	admin.Driver = report.Driver
 	if _, err := database.LocalRestoreAccountSQL(backup, report.ClientHost); err != nil {

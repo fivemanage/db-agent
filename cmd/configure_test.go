@@ -252,7 +252,7 @@ func TestConnectionSummaryHidesSecretsAndEscapesTerminalContent(t *testing.T) {
 	}
 	setup := databaseSetup{inspect: func(context.Context, config.DatabaseConfig) database.Report { return setupReport(false) }}
 
-	err = setupDatabase(context.Background(), input, &output, candidate, setup)
+	_, err = setupDatabase(context.Background(), input, &output, candidate, setup)
 
 	text := output.String()
 	if err == nil || !strings.Contains(text, `Connected to MySQL 8.4.0 ("backup\x1b[31m"@127.0.0.1:3306/game)`) {
@@ -288,7 +288,7 @@ func TestWizardApprovesObservedClientHostBeforeProvisioning(t *testing.T) {
 		if approve {
 			answer = "y\n"
 		}
-		err := setupDatabase(context.Background(), bufio.NewReader(strings.NewReader(answer)), &output, config.DatabaseConfig{Host: "localhost", User: "root", Databases: []string{"es_extended"}}, setup)
+		_, err := setupDatabase(context.Background(), bufio.NewReader(strings.NewReader(answer)), &output, config.DatabaseConfig{Host: "localhost", User: "root", Databases: []string{"es_extended"}}, setup)
 		if created != approve || saved != approve || (err == nil) != approve {
 			t.Fatalf("approval not enforced: approved=%t created=%t saved=%t err=%v", approve, created, saved, err)
 		}
@@ -318,7 +318,7 @@ func TestWizardDoesNotGuessUnknownClientHost(t *testing.T) {
 		if admin {
 			user = "root"
 		}
-		err := setupDatabase(context.Background(), bufio.NewReader(strings.NewReader("y\n")), &output, config.DatabaseConfig{Host: "localhost", User: user, Password: "secret", Databases: []string{"game"}}, setup)
+		_, err := setupDatabase(context.Background(), bufio.NewReader(strings.NewReader("y\n")), &output, config.DatabaseConfig{Host: "localhost", User: user, Password: "secret", Databases: []string{"game"}}, setup)
 		if (err == nil) != !admin || saved != !admin || strings.Contains(output.String(), "CREATE USER") {
 			t.Fatalf("unknown client host guessed or existing account blocked: admin=%t saved=%t err=%v", admin, saved, err)
 		}
@@ -332,7 +332,7 @@ func TestWizardRequiresExistingBackupAccountConfirmation(t *testing.T) {
 			inspect: func(context.Context, config.DatabaseConfig) database.Report { return setupReport(false) },
 			save:    func(config.DatabaseConfig) error { t.Fatal("unconfirmed account saved"); return nil },
 		}
-		if err := setupDatabase(context.Background(), bufio.NewReader(strings.NewReader(confirm)), &output, config.DatabaseConfig{User: "backup", Password: "secret", Databases: []string{"game"}}, setup); err == nil {
+		if _, err := setupDatabase(context.Background(), bufio.NewReader(strings.NewReader(confirm)), &output, config.DatabaseConfig{User: "backup", Password: "secret", Databases: []string{"game"}}, setup); err == nil {
 			t.Fatal("confirmation not required")
 		}
 	}

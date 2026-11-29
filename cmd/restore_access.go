@@ -52,7 +52,7 @@ func configureRestoreAccounts(ctx context.Context, input *bufio.Reader, output i
 	case "1":
 		return setupDashboardRestores(ctx, input, output, settings, config.DatabaseConfig{}, readSecret, setup)
 	case "2":
-		return authorizeRestoreAccess(ctx, input, output, settings.Database, readSecret, setup.check, setup.save)
+		return authorizeRestoreAccess(ctx, input, output, settings.Database, readSecret, setup.check, setup.save, setup.inspect)
 	case "3":
 		return nil
 	default:
@@ -73,6 +73,7 @@ func restoreAccountSetup(path string, backup config.DatabaseConfig) restoreInsta
 
 func authorizeRestoreAccess(ctx context.Context, input *bufio.Reader, output io.Writer, backup config.DatabaseConfig,
 	readSecret func() (string, error), check func(context.Context, config.DatabaseConfig, config.RestoreConfig) error, save func(config.RestoreConfig) error,
+	inspect func(context.Context, config.DatabaseConfig) database.Report,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -84,7 +85,9 @@ func authorizeRestoreAccess(ctx context.Context, input *bufio.Reader, output io.
 	view.step(1, 3, "Restore account")
 	fmt.Fprintln(output, "  Not root, your game-server login, or your read-only backup login.")
 	fmt.Fprintln(output, "  Need an account? Enter ? for instructions for your database administrator.")
-	user, err := promptRestoreUser(ctx, input, output, backup.User)
+	user, err := promptRestoreUser(ctx, input, output, backup.User, func() bool {
+		return showRestoreAccountHelp(ctx, output, backup, inspect)
+	})
 	if err != nil {
 		return err
 	}
@@ -154,7 +157,7 @@ func authorizeRestoreAccess(ctx context.Context, input *bufio.Reader, output io.
 	return nil
 }
 
-func promptRestoreUser(ctx context.Context, input *bufio.Reader, output io.Writer, backupUser string) (string, error) {
+func promptRestoreUser(ctx context.Context, input *bufio.Reader, output io.Writer, backupUser string, help func() bool) (string, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -165,7 +168,10 @@ func promptRestoreUser(ctx context.Context, input *bufio.Reader, output io.Write
 		}
 		switch {
 		case user == "?":
-			printRestoreAccountHelp(output)
+			if !help() {
+				return "", errors.New("dashboard restore setup stopped; no restore authorization was saved")
+			}
+			fmt.Fprintln(output, "\n  Once the account is ready, enter its username below (db_agent_restore).")
 		case user == "":
 			newSetupOutput(output).warn("Enter the restore account username, or ? for setup instructions.")
 		case strings.EqualFold(user, "root"):
@@ -178,20 +184,37 @@ func promptRestoreUser(ctx context.Context, input *bufio.Reader, output io.Write
 	}
 }
 
-func printRestoreAccountHelp(output io.Writer) {
+func showRestoreAccountHelp(ctx context.Context, output io.Writer, backup config.DatabaseConfig, inspect func(context.Context, config.DatabaseConfig) database.Report) bool {
 	newSetupOutput(output).section("Create a dedicated restore account (administrator task)")
-	fmt.Fprintln(output, "  Ask your database administrator to run the SQL below, then return here.")
+	fmt.Fprintln(output, "  On MySQL 8 and later, dashboard restores require partial_revokes to be OFF.")
+	fmt.Fprintln(output, "  Ask your administrator to check SELECT @@GLOBAL.partial_revokes; on the same MySQL 8+ server.")
+	fmt.Fprintln(output, "  If it is ON, unavailable, or cannot be verified, use backups only. Do not change the setting to enable restores.")
+	var report database.Report
+	if inspect != nil {
+		report = inspect(ctx, backup)
+	}
+	if report.PartialRevokes {
+		fmt.Fprintln(output, "  This server has partial_revokes ON. No restore account SQL is shown. Continue with backups only.")
+		return false
+	}
+	if _, supported := manualAccountGrantVersion(report.Driver, report.Version); !supported || report.GrantRulesUnverified {
+		fmt.Fprintln(output, "  No restore account SQL is shown. Ask your administrator to verify the server engine, full version, and grant settings locally. Continue with backups only until verified.")
+		return false
+	}
+	fmt.Fprintln(output, "  Ask your database administrator to run the SQL below on the same local MySQL/MariaDB server.")
 	fmt.Fprintln(output, "  If the dedicated account already exists, verify its grants; do not recreate it.")
 	fmt.Fprintln(output, "\n  Replace the placeholders first:")
-	fmt.Fprintln(output, "  - <private restore password>: a new, strong password used only here.")
+	fmt.Fprintln(output, "  - <private restore password>: generate a new long random password with uppercase and lowercase ASCII letters, digits, and SQL-safe punctuation such as !, _, or -. Do not use quotes or backslashes in the password. Replace the entire placeholder, including the brackets, with that password enclosed in single quotes.")
 	fmt.Fprintln(output, "  - <exact local client host>: the host MySQL/MariaDB sees for this agent.")
 	fmt.Fprintln(output, "    Check USER() from a connection using the agent's local TCP address.")
 	fmt.Fprintln(output, "    Docker may report a bridge IP. Never use % or a subnet as the host.")
 	fmt.Fprintln(output, "\n  Grant only these permissions, with no roles or production database access.")
 	fmt.Fprintln(output, "  CREATE USER allows SQL user management server-wide. Protect this account.")
 	wrap := strings.NewReplacer(" IDENTIFIED BY ", "\n      IDENTIFIED BY ", " ON ", "\n      ON ", " TO ", "\n      TO ", ", REFERENCES", ",\n      REFERENCES")
-	for _, statement := range database.RestoreAccessSQL() {
-		fmt.Fprintf(output, "\n    %s;\n", wrap.Replace(statement))
-	}
-	fmt.Fprintln(output, "\n  Once the account is ready, enter its username below (db_agent_restore).")
+	statements := database.RestoreAccessSQL()
+	fmt.Fprintln(output, "\n  Run CREATE USER by itself first:")
+	fmt.Fprintf(output, "\n    %s;\n", wrap.Replace(strings.Replace(statements[0], "'<private restore password>'", "<private restore password>", 1)))
+	fmt.Fprintln(output, "\n  Run these grants only after CREATE USER succeeds, or after your administrator verifies the matching dedicated account already exists:")
+	printManualAccountGrants(output, report.Driver, report.Version, statements[1:])
+	return true
 }

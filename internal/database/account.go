@@ -17,44 +17,59 @@ import (
 )
 
 const backupAccount = "'db_agent_backup'@'localhost'"
+const backupPasswordPlaceholder = "<generated password>"
+const mysqlRoutineGrant = "SHOW_ROUTINE ON *.*"
+const mariadbScopedRoutineGrant = "SHOW CREATE ROUTINE"
+const legacyRoutineGrant = "SELECT ON `mysql`.`proc`"
 
 // BackupAccountSQL previews operations without generating or revealing a
 // password. Execution substitutes a CSPRNG-generated hex password.
 func BackupAccountSQL(driver, version string, databases []string) ([]string, error) {
+	return backupAccountSQL(driver, version, databases, backupAccount)
+}
+
+func backupAccountSQL(driver, version string, databases []string, account string) ([]string, error) {
 	if len(databases) == 0 {
 		return nil, errors.New("confirm at least one application database before creating an account")
 	}
-	statements := []string{"CREATE USER " + backupAccount + " IDENTIFIED BY '<generated password>'"}
-	seen := map[string]bool{}
 	for _, name := range databases {
 		if name == "" || systemDatabase(name) || strings.ContainsFunc(name, unicode.IsControl) {
 			return nil, errors.New("scoped account requires application database names without control characters")
 		}
-		if !seen[name] {
-			statements = append(statements, "GRANT SELECT, SHOW VIEW, EVENT, TRIGGER ON "+quoteGrantIdentifier(name)+".* TO "+backupAccount)
-			seen[name] = true
-		}
 	}
-	major, minor := versionNumbers(version)
+	routine, err := routineGrant(driver, version)
+	if err != nil {
+		return nil, err
+	}
+	grants := requiredBackupGrants(nil, databases, driver, routine).statements(account, routine)
+	return append([]string{"CREATE USER " + account + " IDENTIFIED BY '" + backupPasswordPlaceholder + "'"}, grants...), nil
+}
+
+func routineGrant(driver, version string) (string, error) {
 	parts := strings.Split(version, ".")
-	patch := 0
-	if len(parts) > 2 {
-		patch, _ = strconv.Atoi(parts[2])
+	versionErr := errors.New("confirm the exact server version (major.minor.patch) before generating grants")
+	if len(parts) != 3 || strings.ContainsFunc(version, func(r rune) bool { return (r < '0' || r > '9') && r != '.' }) {
+		return "", versionErr
 	}
-	var routine string
+	major, majorErr := strconv.Atoi(parts[0])
+	minor, minorErr := strconv.Atoi(parts[1])
+	patch, patchErr := strconv.Atoi(parts[2])
+	if majorErr != nil || minorErr != nil || patchErr != nil {
+		return "", versionErr
+	}
+
 	switch {
 	case driver == "mysql" && (major > 8 || major == 8 && (minor > 0 || patch >= 20)):
-		routine = "SHOW_ROUTINE ON *.*"
+		return mysqlRoutineGrant, nil
 	case driver == "mysql" && major == 5 && minor == 7:
-		routine = "SELECT ON `mysql`.`proc`"
+		return legacyRoutineGrant, nil
 	case driver == "mariadb" && (major > 11 || major == 11 && minor >= 3):
-		routine = "SHOW CREATE ROUTINE ON *.*"
+		return mariadbScopedRoutineGrant, nil
 	case driver == "mariadb" && (major > 10 || major == 10 && minor >= 3):
-		routine = "SELECT ON `mysql`.`proc`"
+		return legacyRoutineGrant, nil
 	default:
-		return nil, errors.New("automatic least-privilege routine grants are unavailable for this server version; use an existing backup account and ask a local administrator for routine visibility")
+		return "", errors.New("no least-privilege routine grant template for this server version; ask your database administrator about using a supported version")
 	}
-	return append(statements, "GRANT "+routine+" TO "+backupAccount), nil
 }
 
 // LocalBackupAccountSQL creates one identity for the client host seen by the
@@ -66,19 +81,7 @@ func LocalBackupAccountSQL(driver, version string, databases []string, host, cli
 	if err := validateClientHost(clientHost); err != nil {
 		return nil, err
 	}
-	statements, err := BackupAccountSQL(driver, version, databases)
-	if err != nil {
-		return nil, err
-	}
-	account := "'db_agent_backup'@'" + clientHost + "'"
-	for i, statement := range statements {
-		if strings.HasPrefix(statement, "CREATE USER ") {
-			statements[i] = "CREATE USER " + account + " IDENTIFIED BY '<generated password>'"
-		} else {
-			statements[i] = strings.TrimSuffix(statement, backupAccount) + account
-		}
-	}
-	return statements, nil
+	return backupAccountSQL(driver, version, databases, "'db_agent_backup'@'"+clientHost+"'")
 }
 
 func readClientHost(ctx context.Context, db accountExecutor) (string, error) {
@@ -163,16 +166,31 @@ func ProvisionBackupAccount(ctx context.Context, admin config.DatabaseConfig, dr
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
-	return provisionAccount(ctx, db, admin, driver, clientHost, statements, persist)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return errors.New("could not connect with the temporary admin login; no accounts were created")
+	}
+	defer conn.Close()
+	var observedVersion string
+	if err := conn.QueryRowContext(ctx, "SELECT VERSION()").Scan(&observedVersion); err != nil {
+		return errors.New("could not confirm the database server version; no accounts were created")
+	}
+	if observedDriver, numeric := serverVersion(observedVersion); observedDriver != driver || numeric != version {
+		return errors.New("the database server changed after account approval; no accounts were created; retry setup")
+	}
+	return provisionAccount(ctx, conn, admin, driver, version, clientHost, statements, persist)
 }
 
-func provisionAccount(ctx context.Context, db accountExecutor, admin config.DatabaseConfig, driver, clientHost string, statements []string, persist func(config.DatabaseConfig) error) error {
+func provisionAccount(ctx context.Context, db accountExecutor, admin config.DatabaseConfig, driver, version, clientHost string, statements []string, persist func(config.DatabaseConfig) error) error {
 	observedHost, err := readClientHost(ctx, db)
 	if err != nil {
 		return err
 	}
 	if observedHost != clientHost {
 		return errors.New("the database's client host changed after SQL approval; no accounts were created; retry setup to approve the current host")
+	}
+	if readSchemaGrantMode(ctx, db, driver, version) != schemaGrantPatterns {
+		return errors.New("cannot confirm supported schema-grant rules (MySQL partial_revokes must be OFF); no account was created; ask your DBA for an existing dedicated backup login without changing the server setting")
 	}
 
 	var password [32]byte
@@ -230,8 +248,8 @@ func provisionAccount(ctx context.Context, db accountExecutor, admin config.Data
 func backupGrantError(err error, statement string, port int) error {
 	permission := "SELECT, SHOW VIEW, EVENT, and TRIGGER on the selected database"
 	switch {
-	case strings.HasPrefix(statement, "GRANT SHOW CREATE ROUTINE ON *.* TO "):
-		permission = "SHOW CREATE ROUTINE on *.* (to read stored procedure and function definitions)"
+	case strings.HasPrefix(statement, "GRANT SHOW CREATE ROUTINE ON "):
+		permission = "SHOW CREATE ROUTINE on the selected database (to read stored procedure and function definitions)"
 	case strings.HasPrefix(statement, "GRANT SHOW_ROUTINE ON *.* TO "):
 		permission = "SHOW_ROUTINE on *.* (to read stored procedure and function definitions)"
 	case strings.HasPrefix(statement, "GRANT SELECT ON `mysql`.`proc` TO "):

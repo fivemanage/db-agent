@@ -236,7 +236,7 @@ func TestRestoreSetupRequiresExplicitApprovalAndNeverEchoesSecrets(t *testing.T)
 						return errors.New("restore-private raw storage failure")
 					}
 					return nil
-				})
+				}, nil)
 			if (err == nil) != (scenario == "success") || saved != (scenario == "success" || scenario == "save_error") {
 				t.Fatalf("wrong confirmation/save behavior: %v", err)
 			}
@@ -282,7 +282,7 @@ func TestRestoreSetupRejectsBackupAndRootAccountsBeforePassword(t *testing.T) {
 					t.Fatal("unsafe account was connected")
 					return nil
 				},
-				func(config.RestoreConfig) error { t.Fatal("unsafe account was saved"); return nil })
+				func(config.RestoreConfig) error { t.Fatal("unsafe account was saved"); return nil }, nil)
 			if err == nil || !strings.Contains(output.String(), "  ! ") || !strings.Contains(output.String(), "separate") {
 				t.Fatalf("unsafe account needs an actionable warning before retrying: %v, %s", err, output.String())
 			}
@@ -314,6 +314,8 @@ func TestRestoreSetupCanShowHelpAndRetryUnsafeUser(t *testing.T) {
 						t.Fatal("saved an unsafe account")
 					}
 					return nil
+				}, func(context.Context, config.DatabaseConfig) database.Report {
+					return database.Report{Driver: "mysql", Version: "8.4.11"}
 				})
 			if err != nil || passwordReads != 1 || checks != 1 || saves != 1 {
 				t.Fatalf("setup did not resume safely: %v (passwords=%d, checks=%d, saves=%d)", err, passwordReads, checks, saves)

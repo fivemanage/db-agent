@@ -17,6 +17,10 @@ func candidate() config.DatabaseConfig {
 	return config.DatabaseConfig{Driver: "mysql", Host: "127.0.0.1", Port: 3306, User: "backup", Password: "never-print-this", Databases: []string{"game"}}
 }
 
+func expectPartialRevokes(mock sqlmock.Sqlmock, enabled bool) {
+	mock.ExpectQuery("SELECT @@global.partial_revokes").WillReturnRows(sqlmock.NewRows([]string{"partial_revokes"}).AddRow(enabled))
+}
+
 func TestInspectSuccessfulServers(t *testing.T) {
 	for _, test := range []struct{ version, driver, routine string }{
 		{"8.4.2", "mysql", "GRANT SHOW_ROUTINE ON *.* TO `backup`@`localhost`"},
@@ -31,6 +35,9 @@ func TestInspectSuccessfulServers(t *testing.T) {
 			mock.ExpectPing()
 			mock.ExpectQuery("SELECT USER").WillReturnRows(sqlmock.NewRows([]string{"user"}).AddRow("backup@localhost"))
 			mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow(test.version))
+			if test.driver == "mysql" {
+				expectPartialRevokes(mock, false)
+			}
 			mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow("game").AddRow("information_schema").AddRow("mysql"))
 			mock.ExpectExec("USE `game`").WillReturnResult(sqlmock.NewResult(0, 0))
 			mock.ExpectQuery("SHOW GRANTS").WillReturnRows(sqlmock.NewRows([]string{"Grants"}).AddRow("GRANT SELECT, SHOW VIEW, TRIGGER, EVENT ON `game`.* TO `backup`@`localhost`").AddRow(test.routine))
@@ -125,6 +132,7 @@ func TestInspectClientHostDiscoveryDoesNotBlockExistingAccount(t *testing.T) {
 	mock.ExpectPing()
 	mock.ExpectQuery("SELECT USER").WillReturnError(errors.New("never-print-this"))
 	mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("8.4.2"))
+	expectPartialRevokes(mock, false)
 	mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow("game"))
 	mock.ExpectExec("USE `game`").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SHOW GRANTS").WillReturnRows(sqlmock.NewRows([]string{"Grants"}).
@@ -160,6 +168,7 @@ func TestInspectSelectionAndGrantFailures(t *testing.T) {
 			mock.ExpectPing()
 			mock.ExpectQuery("SELECT USER").WillReturnRows(sqlmock.NewRows([]string{"user"}).AddRow("backup@127.0.0.1"))
 			mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("8.4.2"))
+			expectPartialRevokes(mock, false)
 			mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow("game"))
 			if len(test.selected) > 0 {
 				expected := mock.ExpectExec("USE `game`")
@@ -234,17 +243,28 @@ func TestExplainNeverUsesRawErrors(t *testing.T) {
 
 func TestGrantsAreScopedAndConservative(t *testing.T) {
 	grants := []string{"GRANT ALL PRIVILEGES ON `game`.* TO `u`@`localhost` IDENTIFIED BY PASSWORD 'secret'", "GRANT SELECT ON `mysql`.`proc` TO `u`@`localhost`"}
-	if missing := missingGrants(grants, []string{"game"}, "mariadb"); len(missing) != 0 {
+	if missing := requiredBackupGrants(grants, []string{"game"}, "mariadb", "").messages("mariadb"); len(missing) != 0 {
 		t.Fatalf("missing: %v", missing)
 	}
 	if !hasGrant([]string{"GRANT SELECT ON `mysql`.* TO `u`@`localhost`"}, "SELECT", "mysql", "proc") {
 		t.Fatal("schema-wide grant did not include its tables")
 	}
-	if missing := missingGrants(grants, []string{"other"}, "mariadb"); len(missing) == 0 {
+	if !hasGrant([]string{"GRANT SELECT ON mysql.proc TO `u`@`localhost`"}, "SELECT", "mysql", "proc") {
+		t.Fatal("unquoted table grant did not match")
+	}
+	if missing := requiredBackupGrants(grants, []string{"other"}, "mariadb", "").messages("mariadb"); len(missing) == 0 {
 		t.Fatal("other schema grants accepted")
 	}
-	if missing := missingGrants([]string{"GRANT `backup_role` TO `u`@`localhost`"}, []string{"game"}, "mysql"); len(missing) == 0 {
+	if missing := requiredBackupGrants([]string{"GRANT `backup_role` TO `u`@`localhost`"}, []string{"game"}, "mysql", mysqlRoutineGrant).messages("mysql"); len(missing) == 0 {
 		t.Fatal("unverified role accepted")
+	}
+	legacy := requiredBackupGrants(grants[:1], []string{"game"}, "mariadb", legacyRoutineGrant)
+	if len(legacy.routineSchemas) == 0 {
+		t.Fatal("schema-level ALL PRIVILEGES on older MariaDB incorrectly satisfied routine visibility")
+	}
+	modern := requiredBackupGrants(grants, []string{"game"}, "mysql", mysqlRoutineGrant)
+	if len(modern.routineSchemas) == 0 {
+		t.Fatal("legacy mysql.proc access incorrectly satisfied routine visibility on modern MySQL")
 	}
 }
 

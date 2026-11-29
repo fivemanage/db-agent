@@ -19,17 +19,25 @@ func TestBackupAccountLeastPrivilegeSQL(t *testing.T) {
 		{"mysql", "8.4.0", "SHOW_ROUTINE ON *.*"},
 		{"mariadb", "10.3.39", "SELECT ON `mysql`.`proc`"},
 		{"mariadb", "11.2.1", "SELECT ON `mysql`.`proc`"},
-		{"mariadb", "11.3.0", "SHOW CREATE ROUTINE ON *.*"},
+		{"mariadb", "11.3.0", "SHOW CREATE ROUTINE ON `game\\_db`.*"},
 	} {
 		t.Run(test.driver+test.version, func(t *testing.T) {
 			sql, err := BackupAccountSQL(test.driver, test.version, []string{"game_db", "game_db", "other`%db"})
-			if err != nil || len(sql) != 4 {
+			wantLen := 4
+			if strings.HasPrefix(test.routine, "SHOW CREATE ROUTINE") {
+				wantLen = 5
+			}
+			if err != nil || len(sql) != wantLen {
 				t.Fatalf("SQL: %v, error: %v", sql, err)
 			}
 			if sql[1] != "GRANT SELECT, SHOW VIEW, EVENT, TRIGGER ON `game\\_db`.* TO "+backupAccount || sql[2] != "GRANT SELECT, SHOW VIEW, EVENT, TRIGGER ON `other``\\%db`.* TO "+backupAccount || sql[3] != "GRANT "+test.routine+" TO "+backupAccount {
 				t.Fatalf("unexpected grants: %v", sql)
 			}
-			if missing := missingGrants(sql[1:], []string{"game_db", "other`%db"}, test.driver); len(missing) != 0 {
+			routine, err := routineGrant(test.driver, test.version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if missing := requiredBackupGrants(sql[1:], []string{"game_db", "other`%db"}, test.driver, routine).messages(test.driver); len(missing) != 0 {
 				t.Fatalf("generated grants do not satisfy diagnostics: %v", missing)
 			}
 		})
@@ -86,7 +94,7 @@ func TestProvisionAccountPersistenceAndRollback(t *testing.T) {
 			}
 			persisted := false
 			admin := config.DatabaseConfig{Host: "127.0.0.1", Port: 3307, User: "root", Password: "raw-admin-secret", Databases: []string{"game_db"}}
-			err = provisionAccount(context.Background(), db, admin, "mariadb", "localhost", statements, func(c config.DatabaseConfig) error {
+			err = provisionAccount(context.Background(), db, admin, "mariadb", "11.7.2", "localhost", statements, func(c config.DatabaseConfig) error {
 				persisted = true
 				if c.User != "db_agent_backup" || c.Password == admin.Password || len(c.Password) != 64 || c.Databases[0] != "game_db" {
 					t.Fatal("admin credentials passed to persistence or scope changed")
@@ -106,7 +114,7 @@ func TestProvisionAccountPersistenceAndRollback(t *testing.T) {
 			case "schema denied", "routine denied":
 				permission := "SELECT, SHOW VIEW, EVENT, and TRIGGER on the selected database"
 				if failure == "routine denied" {
-					permission = "SHOW CREATE ROUTINE on *.*"
+					permission = "SHOW CREATE ROUTINE on the selected database"
 				}
 				for _, want := range []string{permission, "WITH GRANT OPTION", "port 3307", "removed the user it just created", "db-agent configure", "don't need a new setup token"} {
 					if !strings.Contains(err.Error(), want) {
@@ -168,7 +176,7 @@ func TestObservedClientHostAccountSQL(t *testing.T) {
 			account := "'db_agent_backup'@'" + test.observed + "'"
 			if statements[0] != "CREATE USER "+account+" IDENTIFIED BY '<generated password>'" ||
 				statements[1] != "GRANT SELECT, SHOW VIEW, EVENT, TRIGGER ON `es\\_extended`.* TO "+account ||
-				statements[2] != "GRANT SHOW CREATE ROUTINE ON *.* TO "+account {
+				statements[2] != "GRANT SHOW CREATE ROUTINE ON `es\\_extended`.* TO "+account {
 				t.Fatalf("plan did not restrict grants to the observed host and schema: %v", statements)
 			}
 		})
@@ -213,7 +221,7 @@ func TestProvisionBridgeAccountPersistenceAndRollback(t *testing.T) {
 				}
 			}
 			saved := false
-			err = provisionAccount(context.Background(), db, admin, "mariadb", "172.19.0.1", statements, func(c config.DatabaseConfig) error {
+			err = provisionAccount(context.Background(), db, admin, "mariadb", "11.4.13", "172.19.0.1", statements, func(c config.DatabaseConfig) error {
 				saved = true
 				if c.Host != "127.0.0.1" || c.Port != admin.Port || c.User != "db_agent_backup" || c.Password == admin.Password || len(c.Password) != 64 {
 					t.Fatal("backup settings lost the local destination or reused admin credentials")
@@ -261,7 +269,7 @@ func TestProvisionRequiresApprovedClientHost(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = provisionAccount(context.Background(), db, config.DatabaseConfig{Host: "localhost"}, "mysql", "172.19.0.1", statements, func(config.DatabaseConfig) error {
+			err = provisionAccount(context.Background(), db, config.DatabaseConfig{Host: "localhost"}, "mysql", "8.4.0", "172.19.0.1", statements, func(config.DatabaseConfig) error {
 				t.Fatal("unapproved host reached persistence")
 				return nil
 			})
@@ -286,8 +294,9 @@ func TestExistingTCPIdentityIsNotAlteredOrRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	mock.ExpectQuery("SELECT USER").WillReturnRows(sqlmock.NewRows([]string{"user"}).AddRow("root@127.0.0.1"))
+	expectPartialRevokes(mock, false)
 	mock.ExpectExec("^CREATE USER 'db_agent_backup'@'127.0.0.1' IDENTIFIED BY '[0-9a-f]{64}'$").WillReturnError(errors.New("already exists"))
-	err = provisionAccount(context.Background(), db, config.DatabaseConfig{Host: "127.0.0.1"}, "mysql", "127.0.0.1", statements, func(config.DatabaseConfig) error { t.Fatal("persistence called for failed TCP creation"); return nil })
+	err = provisionAccount(context.Background(), db, config.DatabaseConfig{Host: "127.0.0.1"}, "mysql", "8.4.0", "127.0.0.1", statements, func(config.DatabaseConfig) error { t.Fatal("persistence called for failed TCP creation"); return nil })
 	if err == nil {
 		t.Fatal("existing TCP identity creation accepted")
 	}
@@ -307,6 +316,7 @@ func TestCreatedTCPAccountRollsBackWhenVerificationFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	mock.ExpectQuery("SELECT USER").WillReturnRows(sqlmock.NewRows([]string{"user"}).AddRow("root@127.0.0.1"))
+	expectPartialRevokes(mock, false)
 	for _, statement := range statements {
 		if strings.HasPrefix(statement, "CREATE USER ") {
 			pattern := strings.ReplaceAll(regexp.QuoteMeta(statement), regexp.QuoteMeta("<generated password>"), "[0-9a-f]{64}")
@@ -316,7 +326,7 @@ func TestCreatedTCPAccountRollsBackWhenVerificationFails(t *testing.T) {
 		}
 	}
 	mock.ExpectExec("^" + regexp.QuoteMeta("DROP USER 'db_agent_backup'@'127.0.0.1'") + "$").WillReturnResult(sqlmock.NewResult(0, 0))
-	err = provisionAccount(context.Background(), db, config.DatabaseConfig{Host: "127.0.0.1"}, "mysql", "127.0.0.1", statements, func(config.DatabaseConfig) error { return errors.New("verification failed") })
+	err = provisionAccount(context.Background(), db, config.DatabaseConfig{Host: "127.0.0.1"}, "mysql", "8.4.0", "127.0.0.1", statements, func(config.DatabaseConfig) error { return errors.New("verification failed") })
 	if err == nil {
 		t.Fatal("failed verification accepted")
 	}
@@ -332,8 +342,15 @@ func TestAdministrativeCredentialsAreConservativelyIdentified(t *testing.T) {
 		"GRANT FILE ON *.* TO 'admin'@'localhost'",
 		"GRANT SELECT ON `game`.* TO 'admin'@'localhost' WITH GRANT OPTION",
 		"GRANT `admin_role`@`%` TO 'user'@'localhost'",
+		"GRANT ALL PRIVILEGES ON `game`.* TO 'user'@'localhost'",
+		"GRANT UPDATE ON `game`.* TO 'user'@'localhost'",
+		"GRANT INSERT ON `game`.`players` TO 'user'@'localhost'",
+		"GRANT EXECUTE ON PROCEDURE `game`.`change_data` TO 'user'@'localhost'",
+		"GRANT EVENT ON `other`.* TO 'user'@'localhost'",
+		"GRANT TRIGGER ON `game%`.* TO 'user'@'localhost'",
+		"GRANT INSERT ON `game`.* TO PUBLIC",
 	} {
-		if !administrativeGrants([]string{grant}) {
+		if !administrativeGrants([]string{grant}, []string{"game"}, schemaGrantPatterns) {
 			t.Fatal("potentially administrative credentials treated as a backup account")
 		}
 	}
@@ -343,7 +360,7 @@ func TestAdministrativeCredentialsAreConservativelyIdentified(t *testing.T) {
 		"GRANT SHOW_ROUTINE ON *.* TO 'backup'@'localhost'",
 		"GRANT SELECT ON `mysql`.`proc` TO 'backup'@'localhost'",
 	}
-	if administrativeGrants(grants) {
+	if administrativeGrants(grants, []string{"game"}, schemaGrantPatterns) {
 		t.Fatal("documented backup privileges classified as administrative")
 	}
 }

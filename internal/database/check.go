@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -29,13 +30,16 @@ type Check struct {
 }
 
 type Report struct {
-	Checks         []Check
-	Driver         string
-	Version        string
-	ClientHost     string
-	Databases      []string
-	CanCreateUser  bool
-	Administrative bool
+	Checks               []Check
+	Driver               string
+	Version              string
+	ClientHost           string
+	Databases            []string
+	CanCreateUser        bool
+	Administrative       bool
+	PartialRevokes       bool
+	GrantRulesUnverified bool
+	BackupRepair         *BackupGrantHelp `json:"-"`
 }
 
 func (r Report) Passed() bool {
@@ -50,6 +54,16 @@ func (r Report) Passed() bool {
 
 // Inspect accepts both candidate wizard settings and persisted local settings.
 func Inspect(ctx context.Context, settings config.DatabaseConfig) Report {
+	return inspectSettings(ctx, settings, false)
+}
+
+// InspectSetup can return operator-facing SQL. Only interactive local setup
+// should call it; shared diagnostics use Inspect and its identifier-free checks.
+func InspectSetup(ctx context.Context, settings config.DatabaseConfig) Report {
+	return inspectSettings(ctx, settings, true)
+}
+
+func inspectSettings(ctx context.Context, settings config.DatabaseConfig, localHelp bool) Report {
 	if err := settings.ValidateConnection(); err != nil {
 		return unavailable("Database connectivity", err.Error())
 	}
@@ -63,7 +77,14 @@ func Inspect(ctx context.Context, settings config.DatabaseConfig) Report {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
 
-	return inspect(ctx, db, settings)
+	// The verified account, schema visibility, and grants must come from the
+	// same session, even if a connection is lost during inspection.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return inspectionConnectionFailure(err)
+	}
+	defer conn.Close()
+	return inspectSession(ctx, conn, settings, localHelp)
 }
 
 func openDatabase(settings config.DatabaseConfig) (*sql.DB, error) {
@@ -127,16 +148,29 @@ func unavailable(name, message string) Report {
 	return r
 }
 
-func inspect(ctx context.Context, db *sql.DB, settings config.DatabaseConfig) Report {
-	if err := db.PingContext(ctx); err != nil {
-		r := unavailable("Database connectivity", Explain(err))
-		var serverErr *mysql.MySQLError
-		if errors.As(err, &serverErr) {
-			r.Checks[0] = Check{Name: "Database connectivity", Passed: true, Message: "Server reached."}
-			r.Checks[1] = Check{Name: "Database authentication", Message: Explain(err)}
-		}
+type databaseInspector interface {
+	accountExecutor
+	PingContext(context.Context) error
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
 
-		return r
+func inspect(ctx context.Context, db *sql.DB, settings config.DatabaseConfig) Report {
+	return inspectSession(ctx, db, settings, false)
+}
+
+func inspectionConnectionFailure(err error) Report {
+	r := unavailable("Database connectivity", Explain(err))
+	var serverErr *mysql.MySQLError
+	if errors.As(err, &serverErr) {
+		r.Checks[0] = Check{Name: "Database connectivity", Passed: true, Message: "Server reached."}
+		r.Checks[1] = Check{Name: "Database authentication", Message: Explain(err)}
+	}
+	return r
+}
+
+func inspectSession(ctx context.Context, db databaseInspector, settings config.DatabaseConfig, localHelp bool) Report {
+	if err := db.PingContext(ctx); err != nil {
+		return inspectionConnectionFailure(err)
 	}
 
 	r := Report{Checks: []Check{
@@ -159,31 +193,34 @@ func inspect(ctx context.Context, db *sql.DB, settings config.DatabaseConfig) Re
 		}
 		r.Checks = append(r.Checks, Check{Name: "Database version", Passed: supported, Message: message})
 	}
+	mode := readSchemaGrantMode(ctx, db, r.Driver, r.Version)
+	r.PartialRevokes, r.GrantRulesUnverified = mode == schemaGrantLiteral, mode == schemaGrantUnknown
 
 	rows, err := db.QueryContext(ctx, "SHOW DATABASES")
-	if err != nil {
+	if err != nil && !databaseDiscoveryDenied(err) {
 		r.Checks = append(r.Checks, Check{Name: "Database selection", Message: Explain(err)}, Check{Name: "Required grants", Skipped: true, Message: "Resolve database discovery first."})
 		return r
 	}
 
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			r.Checks = append(r.Checks, Check{Name: "Database selection", Message: "Cannot read visible databases; check server compatibility."}, Check{Name: "Required grants", Skipped: true, Message: "Resolve database discovery first."})
+	if rows != nil {
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				r.Checks = append(r.Checks, Check{Name: "Database selection", Message: "Cannot read visible databases; check server compatibility."}, Check{Name: "Required grants", Skipped: true, Message: "Resolve database discovery first."})
+				return r
+			}
+
+			if !systemDatabase(name) {
+				r.Databases = append(r.Databases, name)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			r.Checks = append(r.Checks, Check{Name: "Database selection", Message: Explain(err)}, Check{Name: "Required grants", Skipped: true, Message: "Resolve database discovery first."})
 			return r
 		}
-
-		if !systemDatabase(name) {
-			r.Databases = append(r.Databases, name)
-		}
-	}
-
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		r.Checks = append(r.Checks, Check{Name: "Database selection", Message: Explain(err)}, Check{Name: "Required grants", Skipped: true, Message: "Resolve database discovery first."})
-		return r
 	}
 
 	selection := Check{Name: "Database selection", Passed: true, Message: fmt.Sprintf("%d explicitly selected database(s).", len(settings.Databases))}
@@ -192,40 +229,97 @@ func inspect(ctx context.Context, db *sql.DB, settings config.DatabaseConfig) Re
 		selection.Message = "No database selected; run db-agent configure and confirm the backup scope."
 	}
 
+	var denied []string
+	scopeVerified := len(settings.Databases) > 0
 	for _, name := range settings.Databases {
-		// USE distinguishes an absent schema from a schema hidden by grants.
 		if systemDatabase(name) || name == "" {
 			selection.Passed, selection.Message = false, "Select application databases only; system databases cannot be backed up by this path."
+			scopeVerified = false
 			break
 		}
 
 		if _, err := db.ExecContext(ctx, "USE "+quoteIdentifier(name)); err != nil {
 			selection.Passed, selection.Message = false, Explain(err)
+			var dbErr *mysql.MySQLError
+			if localHelp && errors.As(err, &dbErr) && dbErr.Number == 1044 {
+				// Access denied alone does not establish that a database exists.
+				if slices.Contains(r.Databases, name) {
+					denied = append(denied, name)
+					continue
+				}
+				r.BackupRepair = &BackupGrantHelp{Guidance: "Ask your database administrator to verify the exact selected database names on this server (some may be hidden or misspelled), and the account matched by CURRENT_USER() over the same local TCP connection. No grant SQL is shown for an unverified scope. For a dedicated backup login without other write, admin, or role privileges, check SELECT, SHOW VIEW, EVENT, and TRIGGER on those databases and routine visibility for this server version."}
+			}
+			scopeVerified = false
 			break
 		}
 	}
 
 	r.Checks = append(r.Checks, selection)
-	if !selection.Passed || r.Driver == "" {
+	if !scopeVerified || r.Driver == "" {
 		r.Checks = append(r.Checks, Check{Name: "Required grants", Skipped: true, Message: "Resolve database selection and version first."})
 		return r
 	}
 
-	grants, err := readGrants(ctx, db)
+	// The bare form also reports mandatory roles (MySQL) and PUBLIC or
+	// active-role grants (MariaDB); those cannot be used as direct evidence.
+	grants, err := queryGrants(ctx, db, "SHOW GRANTS")
 	if err != nil {
 		r.Checks = append(r.Checks, Check{Name: "Required grants", Message: Explain(err)})
-	} else {
-		r.CanCreateUser = hasGrant(grants, "CREATE USER", "*", "*")
-		r.Administrative = administrativeGrants(grants)
-		missing := missingGrants(grants, settings.Databases, r.Driver)
-		check := Check{Name: "Required grants", Passed: len(missing) == 0, Message: "Logical dump privileges verified (single-transaction, routines, triggers, events, no tablespaces)."}
-		if len(missing) > 0 {
-			check.Message = "Ask a local DB administrator to grant " + strings.Join(missing, ", ") + ". Role-only grants are not verified; grant backup privileges directly to this account."
+		if localHelp {
+			r.BackupRepair = &BackupGrantHelp{Guidance: "Ask your database administrator to verify direct backup privileges on the selected databases and routine visibility for this server version. The agent could not read the account's grants safely."}
 		}
-		r.Checks = append(r.Checks, check)
+		return r
+	}
+
+	routine, _ := routineGrant(r.Driver, r.Version)
+	verifyScope := settings.Databases
+	if r.Driver == "mariadb" || routine == legacyRoutineGrant {
+		verifyScope = append(slices.Clone(verifyScope), "mysql")
+	}
+	if r.Driver == "mariadb" {
+		// Unrelated PUBLIC reads neither disqualify the account nor count as direct grants.
+		grants = slices.DeleteFunc(grants, func(grant string) bool {
+			return unrelatedPublicReadGrant(grant, verifyScope)
+		})
+	}
+	r.CanCreateUser = hasGrant(grants, "CREATE USER", "", "")
+	r.Administrative = administrativeGrants(grants, settings.Databases, mode)
+	if problem := grantVerificationProblem(grants, verifyScope, mode); problem != "" {
+		r.Checks = append(r.Checks, Check{Name: "Required grants", Message: problem})
+		if localHelp && !r.CanCreateUser {
+			r.BackupRepair = &BackupGrantHelp{Guidance: "No grant SQL is shown while the grant scope or account eligibility is unverified. Use a dedicated backup login without other write, admin, or role privileges."}
+		}
+		return r
+	}
+	if localHelp && (r.Administrative || strings.EqualFold(settings.User, "root")) {
+		r.Checks = append(r.Checks, Check{Name: "Required grants", Message: "Use a dedicated backup login without data-write, administrative, or out-of-scope EVENT or TRIGGER privileges."})
+		return r
+	}
+
+	needs := requiredBackupGrantsInMode(grants, settings.Databases, r.Driver, routine, mode)
+	missing := needs.messages(r.Driver)
+	check := Check{Name: "Required grants", Passed: len(missing) == 0, Message: "Logical dump privileges verified (single-transaction, routines, triggers, events, no tablespaces)."}
+	if len(missing) > 0 {
+		check.Message = "Missing direct backup privileges: " + strings.Join(missing, ", ") + "."
+	}
+	r.Checks = append(r.Checks, check)
+	if localHelp && (!check.Passed || !selection.Passed) {
+		switch {
+		case r.PartialRevokes:
+			r.BackupRepair = &BackupGrantHelp{Guidance: "MySQL partial_revokes is ON. Ask your DBA to verify a dedicated backup login with exact grants for this setting; do not change the setting for setup."}
+		case usesWildcardGrant(grants, verifyScope, mode):
+			r.BackupRepair = &BackupGrantHelp{Guidance: "A wildcard grant applies. Adding an exact grant could change which grant matches the schema. Ask your DBA to prepare a dedicated backup login with exact schema grants."}
+		default:
+			r.BackupRepair = backupGrantHelp(ctx, db, r, settings.User, routine, needs, denied)
+		}
 	}
 
 	return r
+}
+
+func databaseDiscoveryDenied(err error) bool {
+	var server *mysql.MySQLError
+	return errors.As(err, &server) && (server.Number == 1044 || server.Number == 1142 || server.Number == 1227)
 }
 
 func Explain(err error) string {

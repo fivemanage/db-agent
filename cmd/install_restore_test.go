@@ -17,13 +17,98 @@ func installRestoreSettings() config.Config {
 }
 
 func TestInstallOffersBackupOnlyWithoutInspectingOrChangingRestoreAccess(t *testing.T) {
-	for _, answer := range []string{"\n", "n\n"} {
+	for _, answer := range []string{"\n", "n\n", "?\n\n"} {
 		var output bytes.Buffer
-		err := setupDashboardRestores(context.Background(), bufio.NewReader(strings.NewReader(answer)), &output, installRestoreSettings(), config.DatabaseConfig{},
-			func() (string, error) { t.Fatal("declined setup asked for admin credentials"); return "", nil }, restoreInstallSetup{})
-		if err != nil || !strings.Contains(output.String(), "Create a restore user? (y/N)") || !strings.Contains(output.String(), "Skipped.") {
+		settings := installRestoreSettings()
+		checks := 0
+		setup := restoreInstallSetup{inspect: func(_ context.Context, c config.DatabaseConfig) database.Report {
+			checks++
+			if c.User != settings.Database.User || c.Password != settings.Database.Password {
+				t.Fatal("restore help did not inspect the saved backup connection")
+			}
+			return database.Report{Driver: "mysql", Version: "8.4.11", PartialRevokes: false, GrantRulesUnverified: false}
+		}}
+		err := setupDashboardRestores(context.Background(), bufio.NewReader(strings.NewReader(answer)), &output, settings, config.DatabaseConfig{},
+			func() (string, error) { t.Fatal("declined setup asked for admin credentials"); return "", nil }, setup)
+		text := output.String()
+		if err != nil || !strings.Contains(text, "Create a restore user? (y/N, ? for help)") || !strings.Contains(text, "Skipped.") || !strings.Contains(text, "Use an existing restore account") {
 			t.Fatalf("backup-only choice failed: %v", err)
 		}
+		helpShown := strings.Contains(text, "CREATE USER 'db_agent_restore'") && strings.Contains(text, "<private restore password>") && strings.Contains(text, "GRANT CREATE USER")
+		if helpShown != strings.HasPrefix(answer, "?") || (checks == 1) != helpShown || checks > 1 || strings.Contains(text, "backup-private") || strings.Contains(text, "Admin password") {
+			t.Fatalf("unexpected restore help or admin prompt: %s", text)
+		}
+		if helpShown {
+			compatibility := strings.Index(text, "SELECT @@GLOBAL.partial_revokes;")
+			create := strings.Index(text, "CREATE USER 'db_agent_restore'")
+			if compatibility < 0 || compatibility > create || !strings.Contains(text, "Do not change the setting") || !strings.Contains(text, "IDENTIFIED BY <private restore password>;") || !strings.Contains(text, "Run these grants only after CREATE USER succeeds") {
+				t.Fatalf("restore help must check compatibility first and use a non-executable password placeholder: %s", text)
+			}
+		}
+	}
+}
+
+func TestRestoreHelpSkipsUnverifiedServersWithoutAskingForAdmin(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		report *database.Report
+	}{
+		{"partial revokes on", &database.Report{Driver: "mysql", Version: "8.4.11", PartialRevokes: true}},
+		{"grant rules unverified", &database.Report{Driver: "mysql", Version: "8.4.11", GrantRulesUnverified: true}},
+		{"malformed version", &database.Report{Driver: "mysql", Version: "8."}},
+		{"partial revokes unavailable", &database.Report{Driver: "mysql", Version: "8.0.15"}},
+		{"unknown engine", &database.Report{Version: "8.4.11"}},
+		{"unavailable server", &database.Report{}},
+		{"absent report", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var output bytes.Buffer
+			settings := installRestoreSettings()
+			setup := restoreInstallSetup{}
+			if test.report != nil {
+				setup.inspect = func(context.Context, config.DatabaseConfig) database.Report { return *test.report }
+			}
+			err := setupDashboardRestores(context.Background(), bufio.NewReader(strings.NewReader("?\ny\n")), &output, settings, config.DatabaseConfig{},
+				func() (string, error) {
+					t.Fatal("unsupported restore help asked for admin credentials")
+					return "", nil
+				}, setup)
+			text := output.String()
+			if err != nil || !strings.Contains(text, "No restore account SQL is shown") || !strings.Contains(text, "Continue with backups only") || strings.Contains(text, "CREATE USER") || strings.Contains(text, "GRANT ") || strings.Contains(text, "SET SESSION") {
+				t.Fatalf("unsupported restore help did not stop safely: %v, %s", err, text)
+			}
+		})
+	}
+}
+
+func TestRestoreManualGrantsRespectReplayProtectionByServer(t *testing.T) {
+	for _, test := range []struct{ driver, version, prefix string }{
+		{"mariadb", "11.4.13", "FOR "},
+		{"mysql", "5.7.44", "-- "},
+		{"mysql", "8.4.11", ""},
+	} {
+		t.Run(test.driver+test.version, func(t *testing.T) {
+			var output bytes.Buffer
+			shown := showRestoreAccountHelp(context.Background(), &output, installRestoreSettings().Database, func(context.Context, config.DatabaseConfig) database.Report {
+				return database.Report{Driver: test.driver, Version: test.version}
+			})
+			text := output.String()
+			for _, want := range []string{"uppercase and lowercase ASCII letters, digits, and SQL-safe punctuation such as !, _, or -", "Do not use quotes or backslashes", "IDENTIFIED BY <private restore password>;", test.prefix + "GRANT CREATE USER ON *.*", test.prefix + "GRANT CREATE, INSERT"} {
+				if !shown || !strings.Contains(text, want) {
+					t.Fatalf("missing %q in restore help: %s", want, text)
+				}
+			}
+			if test.prefix == "" {
+				if strings.Contains(text, "NO_AUTO_CREATE_USER") || !strings.Contains(text, "\n    GRANT CREATE USER ON *.*") {
+					t.Fatal("MySQL 8+ did not get directly runnable grants")
+				}
+			} else {
+				if !strings.Contains(text, "NO_AUTO_CREATE_USER") {
+					t.Fatal("legacy grant help omitted the mode guard")
+				}
+				assertNoBareGrantLines(t, text)
+			}
+		})
 	}
 }
 
@@ -199,5 +284,13 @@ func TestInstallRestoreFailureDoesNotRetryOrRollBackSuccessfulBackupSetup(t *tes
 		func() (string, error) { return "mysql://root:admin-private@127.0.0.1/game_db", nil }, setup)
 	if !errors.Is(err, restoreErr) || !saved || !restored || strings.Contains(output.String(), "Try again") {
 		t.Fatalf("restore failure retried or rolled back backup setup: %v", err)
+	}
+	if err := continueInstallAfterRestore(context.Background(), &output, err); err != nil || !strings.Contains(output.String(), "Continuing with saved backup settings") {
+		t.Fatalf("optional restore failure stopped install without backup-only guidance: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := continueInstallAfterRestore(ctx, &output, restoreErr); !errors.Is(err, context.Canceled) {
+		t.Fatalf("install continued after cancellation: %v", err)
 	}
 }

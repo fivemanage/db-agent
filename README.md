@@ -6,7 +6,7 @@ Automatic, encrypted MySQL and MariaDB backups for your game server.
 
 - **Outbound-only:** No inbound ports to open; works behind NAT and dynamic IPs.
 - **Zero-lock InnoDB dumps:** Uses `--single-transaction`, low process priority, and I/O throttling to avoid game-server lag.
-- **Least-privilege access:** Automatically creates a dedicated read-only `db_agent_backup` user; database credentials never leave your server.
+- **Least-privilege access:** Uses a dedicated read-only backup account; database credentials never leave your server.
 - **Encrypted before upload:** Backups are compressed (`zstd` or `gzip`) and encrypted locally before leaving your machine.
 - **Safe auto-updates:** Signed releases verify Ed25519 signatures and SHA-256 checksums before replacing the binary, with automatic rollback.
 
@@ -65,22 +65,23 @@ curl -fsSL https://fivemanage.com/install/database.sh | sudo bash
 ### 3. Follow the setup prompts
 
 1. **Connect to FiveManage:** Paste your one-time setup token (skipped if passed via the dashboard command). The agent registers and starts its background service immediately.
-2. **Connect your database:** Paste your FiveM `mysql_connection_string` or enter host/port/user/password manually:
+2. **Connect your database:** Paste a connection string or enter the host, port, username, password, and application database name manually:
    ```text
    mysql://user:password@127.0.0.1:3306/es_extended?charset=utf8mb4&connectionLimit=50
    mysql://root@localhost/qbcore
    server=127.0.0.1;port=3306;database=es_extended;userid=root;password=secret
    ```
-   - If you connect with an admin account (including a passwordless local `root`), `db-agent` offers to create a dedicated read-only `db_agent_backup` user with a strong random password. Admin credentials are never saved.
+   - Already have a dedicated backup login? Enter it directly. If you enter an admin login instead (including a passwordless local `root`), `db-agent` offers to create a read-only `db_agent_backup` user with a strong random password. Admin credentials are never saved.
+   - If someone else manages your database, ask them for a dedicated backup login for your game database. Enter that login here; `db-agent` detects the server automatically and tells you if any backup permissions are missing.
    - `connectionLimit` is safely ignored; `ssl=true` requires verified TLS with a local PEM CA file.
-3. **Dashboard restores (optional):** Choose whether to create a separate `db_agent_restore` user so you can restore backups into isolated databases directly from the dashboard. You can skip this and enable it anytime later with `db-agent configure --restore-access`.
+3. **Dashboard restores (optional):** Backups don't require restore access. At the restore prompt, enter `?` for manual help with a separate restore account, or press Enter to skip. If the agent cannot verify the server engine, version, or grant settings, it won't show account SQL. On MySQL 8+, `SELECT @@GLOBAL.partial_revokes;` must confirm that `partial_revokes` is off. If it is on or cannot be verified off, use backups only; don't change the setting to enable restores. If your administrator prepares the restore account separately, run `db-agent configure --restore-access` and choose **Use an existing restore account** to verify and explicitly authorize it without giving the agent an admin login. Never reuse the backup login for restores.
 4. **Dump tool check:** `db-agent` checks for a compatible `mariadb-dump` or `mysqldump`. On Windows, it can locate existing installations in `Program Files` and offer to add them to System `PATH`; on Linux, it can offer to install `mariadb-client` or `mysql-client`.
 
 ### 4. Finish in the dashboard
 
 Return to your database page in FiveManage. If FiveManage has saved a recovery key copy, click **Finish setup** without copying or pasting the key. If you're keeping your own copy, save the file shown in the dashboard somewhere safe off the server and confirm it there.
 
-If a check fails, fix the issue and retry in the dashboard. You don't need to create a new key. Check **Backups** to confirm your first backup completed.
+If database setup was interrupted, run `db-agent configure` to resume. After fixing local issues, run `db-agent test` to verify setup, then finish or retry in the dashboard. You don't need to create a new key. Check **Backups** to confirm your first backup completed. After setup, `db-agent backup --now` can also run a backup on demand.
 
 ---
 
@@ -233,6 +234,7 @@ Keep `config.yaml` and `encryption.key` restricted (`0600` on Linux, SYSTEM/Admi
 | --- | --- |
 | **`mysqldump` / `mariadb-dump` not found** | Install the client tools matching your server's family and major version. On Windows, add the `bin` folder (e.g. `C:\Program Files\MariaDB 11.4\bin`) to **System** `PATH`, then run `db-agent test` (or restart the service with `db-agent stop` && `db-agent start`). |
 | **Setup interrupted partway through** | Rerun `db-agent install` (or `db-agent configure` if already registered). Do **not** delete `config.yaml` or `encryption.key` — existing enrollment and keys are preserved automatically. |
+| **Backup permissions are missing** | Run `db-agent configure` to check the backup login locally. Ask your DBA to apply only the missing grants and follow the safeguards shown. Don't add backup permissions to your game login or a write-capable account; use a separate login with direct grants on the exact selected database. If no runnable grants are shown, have your DBA verify the scope, account, and server settings locally. Leave setup open and choose **Recheck this same login** after the fix; the recheck doesn't ask for your password again or change SQL. Then run `db-agent test`. |
 | **Agent shows offline / stale in dashboard** | Check `db-agent status` and `db-agent test`. On Windows, ensure the `db-agent` service is running (`db-agent start`). Check outbound HTTPS firewall rules. |
 | **Cannot read `recovery.key` on Windows** | Downloaded files inherit your user's ACL. Run the `Set-Acl` snippet in [Recovering on a replacement server](#recovering-on-a-replacement-server-offline) in Admin PowerShell so only SYSTEM and Administrators have access. |
 | **Permissions error running `db-agent` on Windows** | Open **64-bit** PowerShell using **Run as administrator**. |
