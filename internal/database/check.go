@@ -281,6 +281,14 @@ func inspectSession(ctx context.Context, db databaseInspector, settings config.D
 		grants = slices.DeleteFunc(grants, func(grant string) bool {
 			return unrelatedPublicReadGrant(grant, verifyScope)
 		})
+		if !localHelp && slices.ContainsFunc(grants, mariaDBRoleMembership) {
+			// Only an inactive, non-delegable membership is safe to disregard for
+			// existing backups. Never use role grants to prove backup access.
+			var activeRole sql.NullString
+			if err := db.QueryRowContext(ctx, "SELECT CURRENT_ROLE()").Scan(&activeRole); err == nil && !activeRole.Valid {
+				grants = slices.DeleteFunc(grants, mariaDBRoleMembership)
+			}
+		}
 	}
 	r.CanCreateUser = hasGrant(grants, "CREATE USER", "", "")
 	r.Administrative = administrativeGrants(grants, settings.Databases, mode)

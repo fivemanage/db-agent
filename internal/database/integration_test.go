@@ -83,9 +83,26 @@ func TestProvisionedLocalAccountCanDump(t *testing.T) {
 	if Inspect(ctx, outsideScope).Passed() {
 		t.Fatal("wildcard schema grant leaked access")
 	}
+
 	tool := "mysqldump"
 	if r.Driver == "mariadb" {
 		tool = "mariadb-dump"
+		if _, err := db.ExecContext(ctx, "CREATE ROLE diagnostic_reader"); err != nil {
+			t.Fatal("cannot create isolated role")
+		}
+		defer db.ExecContext(ctx, "DROP ROLE diagnostic_reader")
+		if _, err := db.ExecContext(ctx, "GRANT SELECT ON diagnosticXgame.* TO diagnostic_reader"); err != nil {
+			t.Fatal("cannot grant fixture role read access")
+		}
+		if _, err := db.ExecContext(ctx, "GRANT diagnostic_reader TO 'db_agent_backup'@'"+r.ClientHost+"'"); err != nil {
+			t.Fatal("cannot assign inactive role to fixture backup login")
+		}
+		if report := Inspect(ctx, backup); !report.Passed() {
+			t.Fatalf("inactive role blocked a configured backup login with direct grants: %+v", report.Checks)
+		}
+		if InspectSetup(ctx, backup).Passed() {
+			t.Fatal("setup accepted a login with assigned roles")
+		}
 	}
 	options := filepath.Join(t.TempDir(), "client.cnf")
 	contents := fmt.Sprintf("[client]\nuser=%s\npassword=%s\nhost=127.0.0.1\nport=3306\nprotocol=tcp\n", backup.User, backup.Password)

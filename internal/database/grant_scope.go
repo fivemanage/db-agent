@@ -46,7 +46,7 @@ func readSchemaGrantMode(ctx context.Context, db accountExecutor, driver, versio
 }
 
 func splitDirectGrant(grant string) (privileges, scope string, ok bool) {
-	if !strings.HasPrefix(grant, "GRANT ") {
+	if !strings.HasPrefix(grant, "GRANT ") || strings.HasPrefix(grant, "GRANT `") {
 		return "", "", false
 	}
 	start := strings.Index(grant, " ON ")
@@ -61,6 +61,27 @@ func splitDirectGrant(grant string) (privileges, scope string, ok bool) {
 	}
 	host, rest, hostOK := grantIdentifier(rest[1:])
 	return grant[6:start], grant[start+4 : end], hostOK && host != "" && (rest == "" || strings.HasPrefix(rest, " "))
+}
+
+func mariaDBRoleMembership(grant string) bool {
+	body, ok := strings.CutPrefix(grant, "GRANT ")
+	if !ok || !strings.HasPrefix(body, "`") {
+		return false
+	}
+	role, rest, ok := grantIdentifier(body)
+	if !ok || role == "" {
+		return false
+	}
+	recipient, ok := strings.CutPrefix(rest, " TO ")
+	if !ok {
+		return false
+	}
+	user, rest, ok := grantIdentifier(recipient)
+	if !ok || user == "" || !strings.HasPrefix(rest, "@") {
+		return false
+	}
+	host, rest, ok := grantIdentifier(rest[1:])
+	return ok && host != "" && rest == ""
 }
 
 func usesWildcardGrant(grants, databases []string, mode schemaGrantMode) bool {

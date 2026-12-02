@@ -140,6 +140,62 @@ func TestMariaDBBackupChecksWithPublicGrants(t *testing.T) {
 	}
 }
 
+func TestMariaDBBackupChecksWithAssignedRoles(t *testing.T) {
+	const account = "`backup`@`localhost`"
+	const complete = "GRANT SELECT, SHOW VIEW, EVENT, TRIGGER, SHOW CREATE ROUTINE ON `game`.* TO " + account
+	const missingSelect = "GRANT SHOW VIEW, EVENT, TRIGGER, SHOW CREATE ROUTINE ON `game`.* TO " + account
+	const assigned = "GRANT `reader` TO " + account
+	const unverified = "Role-based or unrecognized grants"
+
+	for _, tc := range []struct {
+		name, directGrant, roleGrant, wantFailure string
+		queryRole, roleQueryFails, setup          bool
+		currentRole                               any
+	}{
+		{name: "inactive role does not block existing backup", directGrant: complete, roleGrant: assigned, queryRole: true},
+		{name: "inactive role cannot supply missing direct SELECT", directGrant: missingSelect, roleGrant: assigned, queryRole: true, wantFailure: "Missing direct backup privileges: SELECT"},
+		{name: "active role still blocks", directGrant: complete, roleGrant: assigned, queryRole: true, currentRole: "reader", wantFailure: unverified},
+		{name: "unverified role state still blocks", directGrant: complete, roleGrant: assigned, queryRole: true, roleQueryFails: true, wantFailure: unverified},
+		{name: "setup still rejects role membership", directGrant: complete, roleGrant: assigned, setup: true, wantFailure: unverified},
+		{name: "setup rejects role names that look like SQL", directGrant: complete, roleGrant: "GRANT `reader ON game` TO " + account, setup: true, wantFailure: unverified},
+		{name: "delegable role still blocks", directGrant: complete, roleGrant: assigned + " WITH ADMIN OPTION", wantFailure: unverified},
+		{name: "a grant to a role is not membership", directGrant: complete, roleGrant: "GRANT SELECT ON `game`.* TO `reader`", wantFailure: unverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectPing()
+			mock.ExpectQuery("SELECT USER").WillReturnRows(sqlmock.NewRows([]string{"user"}).AddRow("backup@localhost"))
+			mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("11.4.13-MariaDB"))
+			mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow("game"))
+			mock.ExpectExec("USE `game`").WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectQuery("^SHOW GRANTS$").WillReturnRows(sqlmock.NewRows([]string{"Grants"}).AddRow(tc.directGrant).AddRow(tc.roleGrant))
+			if tc.queryRole {
+				role := mock.ExpectQuery(`^SELECT CURRENT_ROLE\(\)$`)
+				if tc.roleQueryFails {
+					role.WillReturnError(errors.New("private server error"))
+				} else {
+					role.WillReturnRows(sqlmock.NewRows([]string{"CURRENT_ROLE()"}).AddRow(tc.currentRole))
+				}
+			}
+
+			r := inspectSession(context.Background(), db, candidate(), tc.setup)
+			if r.Passed() != (tc.wantFailure == "") || !strings.Contains(r.Checks[4].Message, tc.wantFailure) {
+				t.Fatalf("unexpected grant check: %+v", r.Checks)
+			}
+			if r.BackupRepair != nil && len(r.BackupRepair.Statements) != 0 {
+				t.Fatal("offered repair SQL despite role membership")
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestDeniedDatabaseDiscoveryUsesExplicitScopeWhenPossible(t *testing.T) {
 	for _, test := range []struct {
 		name      string
