@@ -87,12 +87,22 @@ func TestMariaDBBackupChecksWithPublicGrants(t *testing.T) {
 	const complete = "GRANT SELECT, SHOW VIEW, EVENT, TRIGGER, SHOW CREATE ROUTINE" + direct
 	const missingSelect = "GRANT SHOW VIEW, EVENT, TRIGGER, SHOW CREATE ROUTINE" + direct
 	const publicRead = "GRANT SELECT ON `unrelated`.`notes` TO PUBLIC"
+	const defaultTestDB = "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, CREATE TEMPORARY TABLES, LOCK TABLES, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, EVENT, TRIGGER, DELETE HISTORY, SHOW CREATE ROUTINE ON `test`.* TO PUBLIC"
+	const defaultTestPrefix = "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, REFERENCES, INDEX, ALTER, CREATE TEMPORARY TABLES, LOCK TABLES, CREATE VIEW, SHOW VIEW, CREATE ROUTINE, EVENT, TRIGGER, DELETE HISTORY, SHOW CREATE ROUTINE ON `test\\_%`.* TO PUBLIC"
 	for _, test := range []struct {
-		name, directGrant, publicGrant, wantFailure string
-		setup, wantRepair                           bool
+		name, directGrant, publicGrant, database, wantFailure string
+		setup, wantRepair                                     bool
 	}{
 		{name: "unrelated read on table", directGrant: complete, publicGrant: publicRead},
 		{name: "unrelated read on schema", directGrant: complete, publicGrant: "GRANT SELECT, SHOW VIEW ON `unrelated`.* TO PUBLIC"},
+		{name: "default MariaDB test schema grant", directGrant: complete, publicGrant: defaultTestDB},
+		{name: "default MariaDB test prefix grant", directGrant: complete, publicGrant: defaultTestPrefix},
+		{name: "setup accepts default MariaDB test schema grant", directGrant: complete, publicGrant: defaultTestDB, setup: true},
+		{name: "setup accepts default MariaDB test prefix grant", directGrant: complete, publicGrant: defaultTestPrefix, setup: true},
+		{name: "setup identifies missing direct SELECT with default test grant", directGrant: missingSelect, publicGrant: defaultTestPrefix, setup: true, wantRepair: true, wantFailure: "Missing direct backup privileges: SELECT"},
+		{name: "default test grant still blocks when backing up test", directGrant: "GRANT SELECT, SHOW VIEW, EVENT, TRIGGER, SHOW CREATE ROUTINE ON `test`.* TO `backup`@`localhost`", publicGrant: defaultTestDB, database: "test", wantFailure: "Role-based or unrecognized grants"},
+		{name: "default test prefix grant still blocks when backing up test_game", directGrant: "GRANT SELECT, SHOW VIEW, EVENT, TRIGGER, SHOW CREATE ROUTINE ON `test\\_game`.* TO `backup`@`localhost`", publicGrant: defaultTestPrefix, database: "test_game", wantFailure: "Role-based or unrecognized grants"},
+		{name: "delegable default test grant still blocks", directGrant: complete, publicGrant: defaultTestDB + " WITH GRANT OPTION", wantFailure: "Role-based or unrecognized grants"},
 		{name: "still requires direct SELECT", directGrant: missingSelect, publicGrant: publicRead, wantFailure: "Missing direct backup privileges: SELECT"},
 		{name: "setup accepts unrelated read", directGrant: complete, publicGrant: publicRead, setup: true},
 		{name: "setup identifies missing direct SELECT", directGrant: missingSelect, publicGrant: publicRead, setup: true, wantRepair: true, wantFailure: "Missing direct backup privileges: SELECT"},
@@ -111,17 +121,23 @@ func TestMariaDBBackupChecksWithPublicGrants(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
+			settings := candidate()
+			schema := "game"
+			if test.database != "" {
+				schema = test.database
+				settings.Databases = []string{schema}
+			}
 			mock.ExpectPing()
 			mock.ExpectQuery("SELECT USER").WillReturnRows(sqlmock.NewRows([]string{"user"}).AddRow("backup@localhost"))
-			mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("11.4.13-MariaDB"))
-			mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow("game"))
-			mock.ExpectExec("USE `game`").WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("13.1.2-MariaDB"))
+			mock.ExpectQuery("SHOW DATABASES").WillReturnRows(sqlmock.NewRows([]string{"Database"}).AddRow(schema))
+			mock.ExpectExec("USE " + quoteIdentifier(schema)).WillReturnResult(sqlmock.NewResult(0, 0))
 			mock.ExpectQuery("^SHOW GRANTS$").WillReturnRows(sqlmock.NewRows([]string{"Grants"}).AddRow(test.directGrant).AddRow(test.publicGrant))
 			if test.wantRepair {
 				mock.ExpectQuery("SELECT CURRENT_USER").WillReturnRows(sqlmock.NewRows([]string{"user"}).AddRow("backup@localhost"))
 			}
 
-			r := inspectSession(context.Background(), db, candidate(), test.setup)
+			r := inspectSession(context.Background(), db, settings, test.setup)
 			if r.Passed() != (test.wantFailure == "") || !strings.Contains(r.Checks[4].Message, test.wantFailure) {
 				t.Fatalf("unexpected grant check: %+v", r.Checks)
 			}

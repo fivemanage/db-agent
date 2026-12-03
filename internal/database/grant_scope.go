@@ -136,7 +136,7 @@ func tableGrantScope(scope string) (schema, table string, ok bool) {
 	return schema, table, ok && rest == "" && schema != "" && table != ""
 }
 
-func unrelatedPublicReadGrant(grant string, databases []string) bool {
+func unrelatedMariaDBPublicGrant(grant string, databases []string) bool {
 	grant, ok := strings.CutPrefix(grant, "GRANT ")
 	if !ok {
 		return false
@@ -146,9 +146,21 @@ func unrelatedPublicReadGrant(grant string, databases []string) bool {
 		return false
 	}
 	privileges, scope, ok := strings.Cut(grant, " ON ")
-	if !ok {
+	if !ok || privileges == "" || strings.Contains(privileges, " TO ") {
 		return false
 	}
+
+	// MariaDB 11.8+ installers ship default PUBLIC grants on `test` and `test\_%`.
+	if mariaDBDefaultTestScope(scope) {
+		for _, name := range databases {
+			matches, _, known := matchSchemaGrant(scope, name, schemaGrantPatterns)
+			if matches || !known {
+				return false
+			}
+		}
+		return true
+	}
+
 	for _, privilege := range strings.Split(privileges, ",") {
 		switch strings.TrimSpace(privilege) {
 		case "SELECT", "SHOW VIEW":
@@ -176,6 +188,14 @@ func unrelatedPublicReadGrant(grant string, databases []string) bool {
 		}
 	}
 	return true
+}
+
+func mariaDBDefaultTestScope(scope string) bool {
+	if !strings.HasSuffix(scope, ".*") {
+		return false
+	}
+	name, rest, ok := grantIdentifier(scope)
+	return ok && rest == ".*" && (name == "test" || name == `test\_%`)
 }
 
 func exactSelectedScope(scope string, databases []string, mode schemaGrantMode) bool {

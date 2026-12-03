@@ -277,9 +277,10 @@ func inspectSession(ctx context.Context, db databaseInspector, settings config.D
 		verifyScope = append(slices.Clone(verifyScope), "mysql")
 	}
 	if r.Driver == "mariadb" {
-		// Unrelated PUBLIC reads neither disqualify the account nor count as direct grants.
+		// Unrelated PUBLIC reads and MariaDB's default test-schema PUBLIC grants
+		// neither disqualify the account nor count as direct grants.
 		grants = slices.DeleteFunc(grants, func(grant string) bool {
-			return unrelatedPublicReadGrant(grant, verifyScope)
+			return unrelatedMariaDBPublicGrant(grant, verifyScope)
 		})
 		if !localHelp && slices.ContainsFunc(grants, mariaDBRoleMembership) {
 			// Only an inactive, non-delegable membership is safe to disregard for
